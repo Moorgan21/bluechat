@@ -47,9 +47,9 @@ from openai import AsyncOpenAI
 
 from db import (
     ReportVerdict,
-    add_warning,
+    apply_chat_verdict,
     get_session_transcript,
-    grant_report_reward,
+    is_report_decided,
     update_report_verdict,
 )
 
@@ -206,6 +206,11 @@ async def judge_report(report_id: int, session_id: int | None, reporter_id: int,
     reporter_also_guilty) اخطار/پاداشِ لازم رو می‌ده. خروجی یه dict شامل
     نتیجه‌ی نهایی برای اطلاع‌رسانی به کاربرهاست."""
     reason_label = REASON_LABELS_FA.get(reason, reason)
+    already_processed = {"verdict": "already_processed", "reporter_id": reporter_id, "reported_id": reported_id}
+
+    # جابی که قبلاً ثبت شده (مثلاً worker بعد از commit ری‌استارت شده)
+    if await is_report_decided(report_id):
+        return already_processed
 
     if session_id is None:
         await update_report_verdict(report_id, ReportVerdict.no_history, "سشنِ این گزارش یافت نشد.")
@@ -226,50 +231,13 @@ async def judge_report(report_id: int, session_id: int | None, reporter_id: int,
         # قضاوت انجام نشد، پس دستِ خالی برمی‌گردیم و pending می‌ذاریمش
         return {"verdict": "pending"}
 
-    await update_report_verdict(report_id, ReportVerdict(result.verdict), result.reason_fa)
-
-    output: dict = {
-        "verdict": result.verdict,
-        "reason_fa": result.reason_fa,
-        "reporter_id": reporter_id,
-        "reported_id": reported_id,
-    }
-
-    if result.verdict == "guilty":
-        # مقصره: اخطار به REPORTED، پاداش به REPORTER
-        warning_number, auto_banned = await add_warning(reported_id, result.reason_fa, report_id)
-        new_coin_balance = await grant_report_reward(reporter_id, REPORT_REWARD_COINS, report_id)
-        output.update(
-            {
-                "reported_warning_number": warning_number,
-                "reported_auto_banned": auto_banned,
-                "reward_coins": REPORT_REWARD_COINS,
-                "new_coin_balance": new_coin_balance,
-            }
-        )
-    else:
-        # گزارش الکی بوده، این‌بار خودِ REPORTER اخطار می‌گیره
-        warning_number, auto_banned = await add_warning(
-            reporter_id, "ثبت گزارشِ نادرست/بی‌اساس", report_id
-        )
-        output.update(
-            {
-                "reporter_warning_number": warning_number,
-                "reporter_auto_banned": auto_banned,
-            }
-        )
-
-    # این جدا از verdict بالاست: اگه هر دو طرف فحش داده باشن، REPORTER
-    # هم به‌خاطرِ رفتارِ خودش یه اخطارِ جداگانه می‌گیره.
-    if result.reporter_also_guilty and result.reporter_reason_fa:
-        extra_warning_number, extra_auto_banned = await add_warning(
-            reporter_id, result.reporter_reason_fa, report_id
-        )
-        output["reporter_also_guilty"] = True
-        output["reporter_also_guilty_reason_fa"] = result.reporter_reason_fa
-        output["reporter_also_guilty_warning_number"] = extra_warning_number
-        output["reporter_also_guilty_auto_banned"] = extra_auto_banned
-    else:
-        output["reporter_also_guilty"] = False
-
-    return output
+    # اخطارِ جدای REPORTER (وقتی خودش هم مقصر بوده) مستقل از verdictه
+    reporter_reason_fa = result.reporter_reason_fa if result.reporter_also_guilty else None
+    output = await apply_chat_verdict(
+        report_id,
+        ReportVerdict(result.verdict),
+        result.reason_fa,
+        reporter_reason_fa,
+        REPORT_REWARD_COINS,
+    )
+    return output if output is not None else already_processed

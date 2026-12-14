@@ -19,6 +19,7 @@ Redis می‌خونه، قضاوت رو اجرا می‌کنه، و نتیجه �
 """
 import asyncio
 import base64
+import json
 import logging
 import os
 
@@ -27,6 +28,7 @@ from telegram import Bot
 import redis_client as rc
 import metrics
 from ban_enforcement import enforce_ban
+from db import is_user_banned
 from judge import judge_report
 from profile_judge import judge_profile_report
 from verdict_notify import notify_chat_verdict, notify_profile_verdict
@@ -39,8 +41,23 @@ logging.basicConfig(
 )
 logger = logging.getLogger("bluechat.worker")
 
+MAX_ATTEMPTS = 3
+# کوتاه نگه داشته شده چون تاریخچه‌ی گفتگو ۲ دقیقه بعد از پایانِ چت پاک می‌شه
+RETRY_DELAYS = (10, 30)
+JOB_TYPES = ("chat_report", "profile_report")
 
-async def _process_job(bot: Bot, job: dict) -> None:
+
+async def _enforce_existing_bans(bot: Bot, *user_ids: int) -> None:
+    """برای جابی که رأیش قبلاً ثبت شده ولی شاید worker قبل از اعمالِ بن
+    متوقف شده باشه. enforce_ban تکرارش بی‌ضرره."""
+    for user_id in user_ids:
+        if await is_user_banned(user_id):
+            await enforce_ban(bot, user_id)
+
+
+async def _process_job(bot: Bot, job: dict, final_attempt: bool = True) -> bool:
+    """True یعنی جاب تموم شده؛ False یعنی قضاوت انجام نشده و باید دوباره
+    تلاش بشه. پیامِ خطا فقط توی تلاشِ آخر برای کاربر فرستاده می‌شه."""
     job_type = job.get("type")
 
     if job_type == "chat_report":
@@ -56,6 +73,8 @@ async def _process_job(bot: Bot, job: dict) -> None:
         except Exception:
             logger.exception("خطا در judge_report report_id=%s", job.get("report_id"))
             result = {"verdict": "pending"}
+        if result.get("verdict") == "pending" and not final_attempt:
+            return False
         metrics.ai_jobs_done.labels(type="chat_report").inc()
         await notify_chat_verdict(bot, job["reporter_id"], job["reported_id"], result)
 
@@ -67,6 +86,8 @@ async def _process_job(bot: Bot, job: dict) -> None:
             await enforce_ban(bot, result["reporter_id"])
         if result.get("reporter_also_guilty_auto_banned"):
             await enforce_ban(bot, result["reporter_id"])
+        if result.get("verdict") == "already_processed":
+            await _enforce_existing_bans(bot, job["reporter_id"], job["reported_id"])
 
     elif job_type == "profile_report":
         image_b64 = job.get("image_b64")
@@ -82,6 +103,8 @@ async def _process_job(bot: Bot, job: dict) -> None:
         except Exception:
             logger.exception("خطا در judge_profile_report id=%s", job.get("profile_report_id"))
             result = {"verdict": "pending"}
+        if result.get("verdict") == "pending" and not final_attempt:
+            return False
         metrics.ai_jobs_done.labels(type="profile_report").inc()
         await notify_profile_verdict(bot, job["reporter_id"], job["reported_id"], result)
 
@@ -91,9 +114,43 @@ async def _process_job(bot: Bot, job: dict) -> None:
             await enforce_ban(bot, result["reported_id"])
         elif result.get("auto_banned"):
             await enforce_ban(bot, result["reporter_id"])
+        elif result.get("verdict") == "already_processed":
+            await _enforce_existing_bans(bot, job["reporter_id"], job["reported_id"])
 
     else:
         logger.warning("نوع job ناشناخته: %s", job_type)
+
+    return result.get("verdict") != "pending" if job_type in JOB_TYPES else True
+
+
+async def _run_job(bot: Bot, raw: str) -> None:
+    try:
+        job = json.loads(raw)
+        job_type = job.get("type")
+    except (ValueError, AttributeError):
+        job_type = None
+    if job_type not in JOB_TYPES:
+        logger.error("جابِ نامعتبر به لیستِ ناموفق‌ها منتقل شد.")
+        await rc.bury_ai_job(raw)
+        return
+
+    attempts = job.get("attempts", 0) + 1
+    final_attempt = attempts >= MAX_ATTEMPTS
+    try:
+        done = await _process_job(bot, job, final_attempt=final_attempt)
+    except Exception:
+        logger.exception("خطا در پردازشِ جاب type=%s تلاشِ %d", job_type, attempts)
+        done = False
+
+    if done:
+        await rc.ack_ai_job(raw)
+    elif final_attempt:
+        logger.error("جاب بعد از %d تلاش ناموفق موند: type=%s", attempts, job_type)
+        await rc.bury_ai_job(raw)
+    else:
+        # تا پایانِ صبر، جاب توی لیستِ «در حال پردازش» می‌مونه
+        await asyncio.sleep(RETRY_DELAYS[min(attempts, len(RETRY_DELAYS)) - 1])
+        await rc.retry_ai_job(raw, {**job, "attempts": attempts})
 
 
 async def _update_queue_gauge() -> None:
@@ -111,12 +168,27 @@ async def main() -> None:
     bot = Bot(token=BOT_TOKEN)
     logger.info("AI worker started, listening for jobs")
     asyncio.create_task(_update_queue_gauge())
+
     while True:
         try:
-            job = await rc.pop_ai_job(timeout=5)
-            if job is None:
+            recovered = await rc.recover_ai_jobs()
+            break
+        except Exception:
+            logger.exception("بازیابیِ جاب‌های نیمه‌کاره ناموفق بود")
+            await asyncio.sleep(1)
+    if recovered:
+        logger.info("%d جابِ نیمه‌کاره به صف برگشت", recovered)
+
+    # نگه‌داشتنِ ارجاع به taskها تا garbage collect نشن
+    tasks: set[asyncio.Task] = set()
+    while True:
+        try:
+            raw = await rc.reserve_ai_job(timeout=5)
+            if raw is None:
                 continue
-            asyncio.create_task(_process_job(bot, job))
+            task = asyncio.create_task(_run_job(bot, raw))
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
         except Exception:
             logger.exception("خطای غیرمنتظره در حلقه‌ی worker")
             await asyncio.sleep(1)
