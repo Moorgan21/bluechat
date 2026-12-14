@@ -19,20 +19,22 @@
 ## 📑 فهرست مطالب
 
 <ul dir="rtl">
-<li dir="rtl"><a href="#امکانات">✨ امکانات</a></li>
-<li dir="rtl"><a href="#ابزارها">🛠 تکنولوژی‌ها</a></li>
-<li dir="rtl"><a href="#نصب-و-اجرا">🚀 راه‌اندازی</a></li>
-<li dir="rtl"><a href="#تست">🧪 تست‌ها</a></li>
-<li dir="rtl"><a href="#مانیتورینگ">📊 مانیتورینگ</a></li>
-<li dir="rtl"><a href="#مقیاس-پذیری">⚡ مقیاس‌پذیری</a></li>
-<li dir="rtl"><a href="#معماری">🏗 معماری</a></li>
-<li dir="rtl"><a href="#ساختار-پروژه">📁 ساختار پروژه</a></li>
-<li dir="rtl"><a href="#لایسنس">📜 لایسنس</a></li>
+<li dir="rtl"><a href="#features">✨ امکانات</a></li>
+<li dir="rtl"><a href="#tech-stack">🛠 تکنولوژی‌ها</a></li>
+<li dir="rtl"><a href="#getting-started">🚀 راه‌اندازی</a></li>
+<li dir="rtl"><a href="#testing">🧪 تست‌ها</a></li>
+<li dir="rtl"><a href="#monitoring">📊 مانیتورینگ</a></li>
+<li dir="rtl"><a href="#scaling">⚡ مقیاس‌پذیری</a></li>
+<li dir="rtl"><a href="#architecture">🏗 معماری</a></li>
+<li dir="rtl"><a href="#project-structure">📁 ساختار پروژه</a></li>
+<li dir="rtl"><a href="#license">📜 لایسنس</a></li>
 </ul>
 
 ---
 
-## امکانات
+<a id="features"></a>
+
+## ✨ امکانات
 
 ### 💬 چت ناشناس
 
@@ -157,7 +159,9 @@
 
 ---
 
-## ابزارها
+<a id="tech-stack"></a>
+
+## 🛠 تکنولوژی‌ها
 
 | لایه | ابزار |
 |------|-------|
@@ -174,7 +178,9 @@
 
 ---
 
-## نصب و اجرا
+<a id="getting-started"></a>
+
+## 🚀 راه‌اندازی
 
 ### پیش‌نیازها
 <ul dir="rtl">
@@ -239,7 +245,9 @@ SPAM_BLOCK_DURATION=60    # مدت بلاک موقت (ثانیه)
 
 ---
 
-## تست
+<a id="testing"></a>
+
+## 🧪 تست‌ها
 
 تست‌های واحد (`tests/`) روی یه دیتابیس PostgreSQL و یه ایندکسِ Redis کاملاً **ایزوله از پروداکشن** اجرا می‌شن — `conftest.py` عمداً قبل از اجرای هر تستی چک می‌کنه که `DATABASE_URL` به دیتابیسی با نام شاملِ `_test` و `REDIS_URL` به ایندکسِ ۱۵ اشاره کنه، وگرنه کلِ session بلافاصله fail می‌شه (برای جلوگیریِ قطعی از دست‌کاریِ تصادفیِ دیتای واقعی).
 
@@ -265,7 +273,9 @@ docker compose exec -T bot sh -c '
 
 ---
 
-## مانیتورینگ
+<a id="monitoring"></a>
+
+## 📊 مانیتورینگ
 
 ### معماری
 
@@ -347,7 +357,9 @@ https://your-domain.com/grafana/
 
 ---
 
-## مقیاس پذیری
+<a id="scaling"></a>
+
+## ⚡ مقیاس‌پذیری
 
 ### ظرفیت فعلی
 
@@ -388,7 +400,9 @@ https://your-domain.com/grafana/
 
 ---
 
-## معماری
+<a id="architecture"></a>
+
+## 🏗 معماری
 
 </div>
 
@@ -419,7 +433,9 @@ https://your-domain.com/grafana/
 
 ---
 
-## ساختار پروژه
+<a id="project-structure"></a>
+
+## 📁 ساختار پروژه
 
 </div>
 
@@ -482,7 +498,9 @@ bluechat/
 
 ---
 
-## لایسنس
+<a id="license"></a>
+
+## 📜 لایسنس
 
 Copyright (C) 2026 Dariush Lashani
 
