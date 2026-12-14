@@ -923,6 +923,10 @@ async def get_deleted_room_members(room_id: int) -> Optional[list[int]]:
 
 # --- صف جاب‌های AI (برای worker.py) ---
 KEY_AI_JOBS = "bluechat:ai_jobs"
+# جابی که worker برداشته ولی هنوز تمومش نکرده
+KEY_AI_PROCESSING = "bluechat:ai_jobs:processing"
+# جابی که بعد از همه‌ی تلاش‌ها ناموفق مونده (برای بررسیِ دستی)
+KEY_AI_DEAD = "bluechat:ai_jobs:dead"
 
 
 async def push_ai_job(job: dict) -> None:
@@ -935,3 +939,37 @@ async def pop_ai_job(timeout: int = 5) -> Optional[dict]:
         return None
     _, data = result
     return json.loads(data)
+
+
+async def reserve_ai_job(timeout: int = 5) -> Optional[str]:
+    """جاب رو به‌صورتِ atomic از صف به لیستِ «در حال پردازش» می‌بره و
+    JSONِ خامش رو برمی‌گردونه. تا ack/retry/bury صدا زده نشه، جاب توی
+    Redis می‌مونه و با ری‌استارتِ worker گم نمی‌شه."""
+    return await r.blmove(KEY_AI_JOBS, KEY_AI_PROCESSING, timeout, src="RIGHT", dest="LEFT")
+
+
+async def ack_ai_job(raw: str) -> None:
+    await r.lrem(KEY_AI_PROCESSING, 1, raw)
+
+
+async def retry_ai_job(raw: str, job: dict) -> None:
+    async with r.pipeline(transaction=True) as pipe:
+        pipe.lrem(KEY_AI_PROCESSING, 1, raw)
+        pipe.lpush(KEY_AI_JOBS, json.dumps(job, ensure_ascii=False))
+        await pipe.execute()
+
+
+async def bury_ai_job(raw: str) -> None:
+    async with r.pipeline(transaction=True) as pipe:
+        pipe.lrem(KEY_AI_PROCESSING, 1, raw)
+        pipe.lpush(KEY_AI_DEAD, raw)
+        await pipe.execute()
+
+
+async def recover_ai_jobs() -> int:
+    """جاب‌های نیمه‌کاره رو به سرِ صف برمی‌گردونه (قدیمی‌ترین اول). فقط
+    موقعِ استارتِ worker صدا زده می‌شه و فرضش اینه که یه worker داریم."""
+    count = 0
+    while await r.lmove(KEY_AI_PROCESSING, KEY_AI_JOBS, src="LEFT", dest="RIGHT") is not None:
+        count += 1
+    return count

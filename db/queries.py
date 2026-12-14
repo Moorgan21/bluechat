@@ -258,6 +258,134 @@ async def update_report_verdict(report_id: int, verdict: "ReportVerdict", verdic
             await session.commit()
 
 
+async def is_report_decided(report_id: int) -> bool:
+    async with async_session() as session:
+        report = await session.get(Report, report_id)
+        return report is None or report.verdict != ReportVerdict.pending
+
+
+async def is_profile_report_decided(profile_report_id: int) -> bool:
+    async with async_session() as session:
+        report = await session.get(ProfileReport, profile_report_id)
+        return report is None or report.verdict != ReportVerdict.pending
+
+
+async def _lock_users(session: AsyncSession, *user_ids: int) -> dict:
+    # ترتیبِ ثابتِ قفل‌کردن، برای جلوگیری از deadlock
+    return {uid: await session.get(User, uid, with_for_update=True) for uid in sorted(set(user_ids))}
+
+
+def _warn(session: AsyncSession, user: User | None, reason: str, report_id: int | None) -> tuple[int, bool]:
+    if user is None:
+        return (0, False)
+    user.warning_count += 1
+    auto_banned = user.warning_count >= 5
+    if auto_banned:
+        user.is_banned = True
+    session.add(
+        Warning(user_id=user.id, report_id=report_id, warning_number=user.warning_count, reason=reason)
+    )
+    return (user.warning_count, auto_banned)
+
+
+def _reward(session: AsyncSession, user: User | None, amount: int, reason: str) -> int | None:
+    if user is None:
+        return None
+    user.coins += amount
+    session.add(CoinTransaction(user_id=user.id, amount=amount, reason=reason))
+    return user.coins
+
+
+def _set_verdict(report, verdict: ReportVerdict, reason: str) -> None:
+    report.verdict = verdict
+    report.verdict_reason = reason
+    report.verdict_at = datetime.utcnow()
+
+
+async def apply_chat_verdict(
+    report_id: int,
+    verdict: ReportVerdict,
+    reason_fa: str,
+    reporter_reason_fa: str | None,
+    reward_coins: int,
+) -> dict | None:
+    """رأی و همه‌ی اثرهاش (اخطار، بن، پاداش) رو توی یه تراکنش ثبت می‌کنه.
+    اگه این گزارش قبلاً رأی گرفته باشه None برمی‌گردونه و هیچ کاری
+    نمی‌کنه، پس اجرای دوباره‌ی یه جاب کسی رو دو بار جریمه نمی‌کنه."""
+    async with async_session() as session, session.begin():
+        report = await session.get(Report, report_id, with_for_update=True)
+        if report is None or report.verdict != ReportVerdict.pending:
+            return None
+        _set_verdict(report, verdict, reason_fa)
+
+        reporter_id, reported_id = report.reporter_id, report.reported_id
+        users = await _lock_users(session, reporter_id, reported_id)
+        output: dict = {
+            "verdict": verdict.value,
+            "reason_fa": reason_fa,
+            "reporter_id": reporter_id,
+            "reported_id": reported_id,
+            "reporter_also_guilty": False,
+        }
+
+        if verdict == ReportVerdict.guilty:
+            number, banned = _warn(session, users[reported_id], reason_fa, report_id)
+            output.update(
+                reported_warning_number=number,
+                reported_auto_banned=banned,
+                reward_coins=reward_coins,
+                new_coin_balance=_reward(
+                    session, users[reporter_id], reward_coins, f"report_reward:{report_id}"
+                ),
+            )
+        else:
+            number, banned = _warn(session, users[reporter_id], "ثبت گزارشِ نادرست/بی‌اساس", report_id)
+            output.update(reporter_warning_number=number, reporter_auto_banned=banned)
+
+        if reporter_reason_fa:
+            number, banned = _warn(session, users[reporter_id], reporter_reason_fa, report_id)
+            output.update(
+                reporter_also_guilty=True,
+                reporter_also_guilty_reason_fa=reporter_reason_fa,
+                reporter_also_guilty_warning_number=number,
+                reporter_also_guilty_auto_banned=banned,
+            )
+        return output
+
+
+async def apply_profile_verdict(
+    profile_report_id: int,
+    verdict: ReportVerdict,
+    reason_fa: str,
+    reward_coins: int,
+) -> dict | None:
+    """معادلِ apply_chat_verdict برای گزارشِ پروفایل."""
+    async with async_session() as session, session.begin():
+        report = await session.get(ProfileReport, profile_report_id, with_for_update=True)
+        if report is None or report.verdict != ReportVerdict.pending:
+            return None
+        _set_verdict(report, verdict, reason_fa)
+
+        reporter_id, reported_id = report.reporter_id, report.reported_id
+        users = await _lock_users(session, reporter_id, reported_id)
+        output: dict = {"verdict": verdict.value, "reason_fa": reason_fa, "reporter_id": reporter_id}
+
+        if verdict == ReportVerdict.guilty:
+            if users[reported_id] is not None:
+                users[reported_id].is_banned = True
+            output.update(
+                reported_id=reported_id,
+                reward_coins=reward_coins,
+                new_coin_balance=_reward(session, users[reporter_id], reward_coins, "report_reward"),
+            )
+        else:
+            number, banned = _warn(
+                session, users[reporter_id], "ثبت گزارشِ نادرست/بی‌اساس برای پروفایل", None
+            )
+            output.update(warning_number=number, auto_banned=banned)
+        return output
+
+
 async def deduct_coins(user_id: int, amount: int, reason: str) -> int | None:
     """سکه کسر می‌کنه. خروجی: موجودی جدید یا None اگه سکه کافی نباشه."""
     async with async_session() as session:

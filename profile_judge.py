@@ -40,11 +40,8 @@ from gemini_limiter import gemini_limiter
 from db import (
     ProfileReport,
     ReportVerdict,
-    add_warning,
-    async_session,
-    ban_user,
-    grant_report_reward,
-    update_profile_report_verdict,
+    apply_profile_verdict,
+    is_profile_report_decided,
 )
 
 logger = logging.getLogger(__name__)
@@ -152,6 +149,10 @@ async def judge_profile_report(
     """گزارشِ پروفایل رو بررسی می‌کنه: Gemini Vision رو صدا می‌زنه،
     نتیجه رو در ProfileReport ثبت می‌کنه، و بر اساس نتیجه یا بلاکِ
     فوری+پاداش سکه، یا اخطار به گزارش‌دهنده می‌ده."""
+    already_processed = {"verdict": "already_processed", "reporter_id": reporter_id, "reported_id": reported_id}
+    if await is_profile_report_decided(profile_report_id):
+        return already_processed
+
     result = await _run_gemini_profile_judge(
         profile_snapshot.get("display_name"), profile_snapshot.get("bio"), image_bytes
     )
@@ -159,27 +160,10 @@ async def judge_profile_report(
     if result is None:
         return {"verdict": "pending"}
 
-    if result.verdict == "guilty":
-        await update_profile_report_verdict(profile_report_id, ReportVerdict.guilty, result.reason_fa)
-        await ban_user(reported_id)
-        new_balance = await grant_report_reward(reporter_id, PROFILE_REPORT_REWARD_COINS, None)
-        return {
-            "verdict": "guilty",
-            "reason_fa": result.reason_fa,
-            "reported_id": reported_id,
-            "reporter_id": reporter_id,
-            "reward_coins": PROFILE_REPORT_REWARD_COINS,
-            "new_coin_balance": new_balance,
-        }
-    else:
-        await update_profile_report_verdict(profile_report_id, ReportVerdict.dismissed, result.reason_fa)
-        warning_number, auto_banned = await add_warning(
-            reporter_id, "ثبت گزارشِ نادرست/بی‌اساس برای پروفایل", None
-        )
-        return {
-            "verdict": "dismissed",
-            "reason_fa": result.reason_fa,
-            "warning_number": warning_number,
-            "auto_banned": auto_banned,
-            "reporter_id": reporter_id,
-        }
+    output = await apply_profile_verdict(
+        profile_report_id,
+        ReportVerdict(result.verdict),
+        result.reason_fa,
+        PROFILE_REPORT_REWARD_COINS,
+    )
+    return output if output is not None else already_processed

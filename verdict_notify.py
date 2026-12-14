@@ -22,8 +22,19 @@ from telegram.error import TelegramError
 logger = logging.getLogger(__name__)
 
 
+async def _notify_already_processed(bot: Bot, reporter_id: int) -> None:
+    try:
+        await bot.send_message(reporter_id, "✅ بررسیِ گزارشت تموم شده.")
+    except TelegramError:
+        pass
+
+
 async def notify_chat_verdict(bot: Bot, reporter_id: int, reported_id: int, result: dict) -> None:
     verdict = result.get("verdict")
+
+    if verdict == "already_processed":
+        await _notify_already_processed(bot, reporter_id)
+        return
 
     if verdict == "no_history":
         try:
@@ -115,6 +126,10 @@ async def notify_chat_verdict(bot: Bot, reporter_id: int, reported_id: int, resu
 
 async def notify_profile_verdict(bot: Bot, reporter_id: int, reported_id: int, result: dict) -> None:
     verdict = result.get("verdict")
+
+    if verdict == "already_processed":
+        await _notify_already_processed(bot, reporter_id)
+        return
 
     if verdict == "pending":
         try:
