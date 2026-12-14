@@ -1,6 +1,8 @@
 
 # 💬 Blue Chat
 
+**فارسی** | [English](README.en.md)
+
 ![GitHub License](https://img.shields.io/github/license/Moorgan21/bluechat?color=007bff)
 ![Python Version](https://img.shields.io/badge/python-3.11+-blue.svg?logo=python&logoColor=white)
 ![Docker Compatible](https://img.shields.io/badge/docker-compatible-cyan.svg?logo=docker&logoColor=white)
