@@ -1,13 +1,14 @@
-
 # 💬 Blue Chat
 
 **فارسی** | [English](README.en.md)
 
 ![GitHub License](https://img.shields.io/github/license/Moorgan21/bluechat?color=007bff)
-![Python Version](https://img.shields.io/badge/python-3.11+-blue.svg?logo=python&logoColor=white)
+![Python Version](https://img.shields.io/badge/python-3.12-blue.svg?logo=python&logoColor=white)
 ![Docker Compatible](https://img.shields.io/badge/docker-compatible-cyan.svg?logo=docker&logoColor=white)
 ![Architecture](https://img.shields.io/badge/architecture-Async--Worker-orange)
 ![Monitoring](https://img.shields.io/badge/monitoring-Prometheus%20%26%20Grafana-green?logo=grafana&logoColor=white)
+
+<div dir="rtl">
 
 ربات تلگرام برای گفتگوی ناشناس — کاربران به صورت تصادفی یا هدفمند به هم وصل می‌شن و چت می کنند.
 
@@ -93,6 +94,12 @@
 
 - `/settings` — تنظیمات شخصی (ترجیح جنسیت، حریم خصوصی و غیره)
 
+- `/silent` — روشن/خاموش کردنِ حالت سکوتِ پروفایل عمومی
+
+- `/cancel` — لغوِ ویرایشِ پروفایل
+
+- `/help` — راهنما
+
 <br>
 
 ### 👤 پروفایل
@@ -125,7 +132,9 @@
 
 - **سکه‌ی هدیه** — ۱۰ سکه در شروع به همه کاربران
 
-- **معرفی دوستان** — دریافت سکه با معرفی کاربر جدید از طریق لینک رفرال
+- **معرفی دوستان** — ۵ سکه برای معرفی هر کاربر جدید از طریق لینک رفرال (بعد از تکمیل پروفایلش)
+
+- **پاداش گزارش** — ۵ سکه برای هر گزارشی که تأیید بشه
 
 - **جستجوی با فیلتر جنسیت** — انتخاب دختر یا پسر ۲ سکه هزینه دارد؛ «فرقی نمی‌کنه» رایگان است
 
@@ -143,7 +152,9 @@
 
 - **مدیریت محتوا** — بررسی خودکار عکس پروفایل با Google Gemini
 
-- **قضاوت گزارش** — تحلیل تاریخچه‌ی چت و قضاوت گزارش‌های کاربران با DeepSeek
+- **قضاوت گزارش** — تحلیل تاریخچه‌ی چت و قضاوت گزارش‌های گفتگو و پیام با DeepSeek
+
+- **قضاوت گزارش پروفایل** — با Google Gemini؛ در صورت تأیید، کاربر بلافاصله بن می‌شه
 
 - **اخطار و بن خودکار** — ۵ اخطار = بن خودکار توسط سیستم AI
 
@@ -183,7 +194,7 @@
 
 | لایه | ابزار |
 |------|-------|
-| زبان | Python 3.11 |
+| زبان | Python 3.12 |
 | فریم‌ورک ربات | python-telegram-bot 21 (async) |
 | دیتابیس | PostgreSQL + PostGIS |
 | ORM | SQLAlchemy (async) + asyncpg |
@@ -207,6 +218,8 @@
 
 ### مراحل
 
+</div>
+
 ```bash
 # ۱. کلون کن
 git clone https://github.com/Moorgan21/bluechat.git
@@ -216,14 +229,17 @@ cd bluechat
 cp .env.example .env
 # مقادیر .env رو پر کن
 
-# ۳. دیتابیس رو بساز
-psql $DATABASE_URL -f schema.sql
-
-# ۴. اجرا کن
+# ۳. اجرا کن (ربات موقع شروع، جدول‌ها رو خودش می‌سازه)
 docker compose up -d --build
 ```
 
+<div dir="rtl">
+
+قبل از استقرار روی سرور عمومی، توی `docker-compose.yml` مقدار `GF_SERVER_ROOT_URL` رو به دامنه‌ی خودت تغییر بده و رمز پیش‌فرض PostgreSQL رو عوض کن.
+
 ### متغیرهای محیطی (.env)
+
+</div>
 
 ```env
 BOT_TOKEN=          # توکن ربات از BotFather
@@ -251,6 +267,8 @@ SPAM_CMD_WINDOW=10        # پنجره‌ی callback (ثانیه)
 SPAM_BLOCK_DURATION=60    # مدت بلاک موقت (ثانیه)
 ```
 
+<div dir="rtl">
+
 ---
 
 <a id="تستها"></a>
@@ -258,22 +276,25 @@ SPAM_BLOCK_DURATION=60    # مدت بلاک موقت (ثانیه)
 
 تست‌های واحد (`tests/`) روی یه دیتابیس PostgreSQL و یه ایندکسِ Redis کاملاً **ایزوله از پروداکشن** اجرا می‌شن — `conftest.py` عمداً قبل از اجرای هر تستی چک می‌کنه که `DATABASE_URL` به دیتابیسی با نام شاملِ `_test` و `REDIS_URL` به ایندکسِ ۱۵ اشاره کنه، وگرنه کلِ session بلافاصله fail می‌شه (برای جلوگیریِ قطعی از دست‌کاریِ تصادفیِ دیتای واقعی).
 
+وقتی سرویس‌های Docker Compose بالا هستن:
+
+</div>
+
 ```bash
 # ۱. یه دیتابیسِ تستی بساز (یک‌بار کافیه)
-createdb -U bluechat bluechat_test
-DATABASE_URL=postgresql+asyncpg://bluechat:bluechat@localhost:5432/bluechat_test \
-  python3 -c "import asyncio, db; asyncio.run(db.init_db())"
+docker compose exec postgres createdb -U bluechat bluechat_test
 
-# ۲. وابستگی‌های تست رو نصب کن
-pip install -r requirements-dev.txt
-
-# ۳. اجرا کن (حتماً با env جداگانه، نه env پروداکشن)
-DATABASE_URL=postgresql+asyncpg://bluechat:bluechat@localhost:5432/bluechat_test \
-REDIS_URL=redis://localhost:6379/15 \
-  pytest -v
+# ۲. مقداردهی و اجرای تست‌ها
+docker compose exec -T bot sh -c '
+  export DATABASE_URL=postgresql+asyncpg://bluechat:bluechat@postgres:5432/bluechat_test
+  export REDIS_URL=redis://redis:6379/15
+  pip install -q -r requirements-dev.txt &&
+  python -c "import asyncio, db; asyncio.run(db.init_db())" &&
+  python -m pytest -v
+'
 ```
 
-اگه با Docker Compose کار می‌کنی، همین دستورات رو از داخلِ کانتینرِ `bot` (که به شبکه‌ی `postgres`/`redis` دسترسی داره) با `docker compose exec bot sh -c "..."` اجرا کن.
+<div dir="rtl">
 
 ---
 
@@ -282,6 +303,8 @@ REDIS_URL=redis://localhost:6379/15 \
 
 ### معماری
 
+</div>
+
 ```
 bot / worker  ──► prometheus_client (port 8081)  ─┐
 node-exporter ──► سیستم (CPU، RAM، دیسک)          ├──► Prometheus ──► Grafana
@@ -289,13 +312,19 @@ postgres-exporter ──► دیتابیس                     │
 redis-exporter ──► Redis                          ─┘
 ```
 
+<div dir="rtl">
+
 ### دسترسی به Grafana
 
-پنل مانیتورینگ از طریق nginx روی آدرس زیر در دسترسه:
+Grafana روی `127.0.0.1:3000` اجرا می‌شه. با یه reverse proxy مثل nginx (که توی مخزن نیست) روی آدرس زیر در دسترس قرار می‌گیره:
+
+</div>
 
 ```
 https://your-domain.com/grafana/
 ```
+
+<div dir="rtl">
 
 - **user:** admin
 - **pass:** مقدار `GRAFANA_PASSWORD` در `.env` (پیش‌فرض: admin)
@@ -373,9 +402,9 @@ https://your-domain.com/grafana/
 | ۱ پیام/۵ ثانیه (نرمال) | ۵,۰۰۰ جفت | ~۱۰,۰۰۰ نفر |
 | ۱ پیام/۳۰ ثانیه (کند) | ۳۰,۰۰۰ جفت | ~۶۰,۰۰۰ نفر |
 
-هزینه: هر پیام بیشتر از سقف رایگان ۳۰/s برابر **۰.۱ Star** از موجودی ربات کسر می‌شه. نیازی به تغییر کد نیست — فقط از BotFather فعال میشه.
+هزینه: هر پیام بیشتر از سقف رایگان ۳۰/s برابر **۰.۱ Star** از موجودی ربات کسر می‌شه. طبق [FAQ تلگرام](https://core.telegram.org/bots/faq)، فعال‌سازیش حداقل ۱۰۰,۰۰۰ Star موجودی و ۱۰۰,۰۰۰ کاربر فعال ماهانه لازم داره. کد فعلی هم هنوز پارامتر `allow_paid_broadcast` رو موقع ارسال نمی‌فرسته.
 
-> **نتیجه:** با ترکیب افزایش زیرساخت سرور (CPU، RAM، DB replica، Redis Cluster) و فعال‌سازی Telegram Paid Broadcast، مقیاس‌پذیری ربات عملاً **نامحدود** میشه و هیچ سقف ثابتی وجود نداره.
+> **توجه:** اعداد ظرفیتِ این بخش تخمینی هستن، نه نتیجه‌ی تست بار.
 
 ### ویژگی‌های مقیاس‌پذیری
 
@@ -394,6 +423,8 @@ https://your-domain.com/grafana/
 
 <a id="معماری"></a>
 ## 🏗 معماری
+
+</div>
 
 ```
 ┌─────────────────────────────────────────┐
@@ -418,10 +449,14 @@ https://your-domain.com/grafana/
 └─────────────────────────────────────────┘
 ```
 
+<div dir="rtl">
+
 ---
 
 <a id="ساختار-پروژه"></a>
 ## 📁 ساختار پروژه
+
+</div>
 
 ```
 bluechat/
@@ -478,6 +513,8 @@ bluechat/
 └── requirements-dev.txt  # وابستگی‌های اضافیِ تست (pytest)
 ```
 
+<div dir="rtl">
+
 ---
 
 <a id="لایسنس"></a>
@@ -488,3 +525,5 @@ Copyright (C) 2026 Dariush Lashani
 این پروژه تحت مجوز **GNU Affero General Public License v3.0** منتشر شده.
 
 برای جزئیات کامل فایل LICENSE را ببینید یا به [gnu.org/licenses/agpl-3.0](https://www.gnu.org/licenses/agpl-3.0) مراجعه کنید.
+
+</div>
