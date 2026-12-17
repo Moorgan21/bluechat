@@ -52,6 +52,7 @@ from telegram.ext import (
 import redis_client as rc
 import metrics
 import spam_guard
+from update_processor import PerUserUpdateProcessor
 from db import init_db, get_or_create_user, async_session, is_sender_blocked, is_user_banned, refund_coins
 from handlers import pending
 from handlers import anon_note, chat, chatroom, coins, menu, nearby, profile, public_profile, report, search, settings
@@ -685,7 +686,16 @@ def main() -> None:
     if not BOT_TOKEN:
         raise RuntimeError("متغیر محیطی BOT_TOKEN تنظیم نشده.")
 
-    app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
+    # آپدیت‌ها هم‌زمان پردازش می‌شن (یه هندلرِ کند بقیه رو معطل نمی‌کنه)،
+    # ولی آپدیت‌های هر کاربر (و طرفِ چتِ ۱به۱‌ش) پشتِ‌سرهم و به ترتیب اجرا
+    # می‌شن؛ نگاه کن به update_processor.py.
+    app = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .post_init(post_init)
+        .concurrent_updates(PerUserUpdateProcessor(128, partner_lookup=rc.get_partner))
+        .build()
+    )
 
     # گروهِ -2 قبل از -1 اجرا می‌شه. توی هر گروه، فقط اولین هندلری که
     # فیلترش match کنه اجرا می‌شه و بقیه‌ی هندلرهای همون گروه چک نمی‌شن؛
