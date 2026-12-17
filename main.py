@@ -620,13 +620,10 @@ async def _update_metrics_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         pass
 
 
-async def _purge_stale_queue_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """هر ۳ دقیقه ورودی‌های منقضیِ صفِ matching رو پاک می‌کنه. چون با
-    ریستارتِ ربات صفِ Redis خودش پاک نمی‌شه، این job جلوی zombie entry
-    رو می‌گیره."""
-    removed = await rc.purge_stale_queue_entries()
-    if removed:
-        logger.info("پاکسازی صف: %d ورودی منقضی‌شده حذف شد.", removed)
+async def _expired_queue_sweep_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """صفِ Redis با ری‌استارت پاک نمی‌شه ولی تایمرها چرا؛ این job ورودی‌های
+    جامونده رو با بازگشتِ سکه می‌بنده."""
+    await chat.sweep_expired_queue(context)
 
 
 async def _room_join_sweep_job(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -755,7 +752,7 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(callback_router))
 
     app.job_queue.run_repeating(_purge_old_messages_job, interval=60 * 60 * 24, first=60 * 5)
-    app.job_queue.run_repeating(_purge_stale_queue_job, interval=60 * 3, first=30)
+    app.job_queue.run_repeating(_expired_queue_sweep_job, interval=30, first=5)
     app.job_queue.run_repeating(_room_join_sweep_job, interval=60, first=40)
     app.job_queue.run_repeating(_active_room_mirror_sync_job, interval=60 * 2, first=50)
     app.job_queue.run_repeating(_expire_chat_requests_job, interval=30, first=30)

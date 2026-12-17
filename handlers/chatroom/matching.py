@@ -273,14 +273,29 @@ async def try_fill_room_from_queue(room_id: int, context: ContextTypes.DEFAULT_T
 
 async def sweep_room_join_queue(context: ContextTypes.DEFAULT_TYPE) -> None:
     """سیفتی‌نتِ دوره‌ای: اگه trigger به هر دلیلی (مثلاً کرشِ پروسه
-    بینِ commit و trigger) از دست رفته باشه، اینجا دوباره تلاش می‌شه.
-    purge_stale_room_join_queue هم برای حالتِ نادرِ ریستارتِ ربات حینِ
-    انتظارِ کاربره (job_queueِ پیشِ‌فرض بینِ ریستارت‌ها پایدار نمی‌مونه)
-    — دقیقاً همون trade-offِ purge_stale_queue_entries صفِ ۱به۱ (بدونِ
-    بازگشتِ سکه در اون حالتِ نادر)."""
-    await rc.purge_stale_room_join_queue()
+    بینِ commit و trigger) از دست رفته باشه، اینجا دوباره تلاش می‌شه. اول
+    ورودی‌های منقضی‌ای که تایمرشون با ری‌استارت گم شده تسویه می‌شن."""
+    await _refund_expired_room_joins(context)
     for room_id in await list_open_room_ids_with_spare_capacity():
         await try_fill_room_from_queue(room_id, context)
+
+
+async def _refund_expired_room_joins(context: ContextTypes.DEFAULT_TYPE) -> None:
+    for user_id, desired_gender, score in await rc.claim_expired_room_joins():
+        try:
+            await refund_coins(user_id, ROOM_JOIN_COST, "room_join_timeout_refund")
+        except Exception:
+            logger.exception("بازگشتِ سکه‌ی صفِ اتاق برای user_id=%s شکست خورد؛ بعداً دوباره.", user_id)
+            await rc.restore_room_join(user_id, desired_gender, score)
+            continue
+        try:
+            await context.bot.send_message(
+                user_id,
+                "❌ متاسفانه اتاقِ مناسبی پیدا نشد و سکه‌ت برگشت. می‌تونی دوباره امتحان کنی.",
+                reply_markup=main_reply_keyboard(),
+            )
+        except TelegramError:
+            logger.warning("امکان اطلاع‌رسانیِ timeoutِ عضویتِ اتاق به user_id=%s وجود نداشت.", user_id)
 
 
 def _cancel_room_join_timeout_job(user_id: int, context: ContextTypes.DEFAULT_TYPE) -> None:

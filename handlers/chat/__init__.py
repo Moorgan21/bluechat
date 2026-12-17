@@ -35,6 +35,7 @@ from .matching import (
     check_room_conflict,
     handle_desired_gender_callback,
     start_chat,
+    sweep_expired_queue,
     try_match,
 )
 from .relay import (
@@ -58,6 +59,7 @@ __all__ = [
     "check_room_conflict",
     "handle_desired_gender_callback",
     "start_chat",
+    "sweep_expired_queue",
     "try_match",
     "relay_edit",
     "relay_message",

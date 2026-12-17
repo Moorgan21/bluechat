@@ -300,17 +300,47 @@ async def atomic_match_or_enqueue(
 ALREADY_PAIRED = -1
 
 
-async def purge_stale_queue_entries() -> int:
-    """ورودی‌های منقضی‌شده‌ی صف رو پاک می‌کنه (برای حفاظت در برابر ریستارت ربات)."""
+# --- ورودی‌های منقضیِ صف (سیفتی‌نتِ بعد از ری‌استارت) ---
+# تایمرهای job_queue توی حافظه‌ان و با ری‌استارت پاک می‌شن، ولی زمانِ ورود
+# توی خودِ صف (score) می‌مونه. برداشتن با شرطِ «هنوز قدیمیه» اتمیکه تا کسی
+# که همین لحظه دوباره وارد صف شده حذف نشه.
+_CLAIM_EXPIRED_LUA = """
+local score = redis.call("ZSCORE", KEYS[1], ARGV[1])
+if not score or tonumber(score) > tonumber(ARGV[2]) then return false end
+redis.call("ZREM", KEYS[1], ARGV[1])
+return score
+"""
+_claim_expired_script = r.register_script(_CLAIM_EXPIRED_LUA)
+
+SWEEP_GRACE_SECONDS = 15  # اول تایمرِ خودِ کاربر فرصت داره، بعد sweeper
+
+
+async def _claim_expired(keys_by_bucket: dict[str, str], timeout: int) -> list[tuple[int, str, float]]:
     import time
-    cutoff = time.time() - QUEUE_TIMEOUT_SECONDS
-    total = 0
-    for gender in PARTNER_GENDERS:
-        removed = await r.zremrangebyscore(
-            KEY_WAITING_QUEUE_BY_GENDER.format(gender=gender), "-inf", cutoff
-        )
-        total += removed
-    return total
+
+    cutoff = time.time() - timeout - SWEEP_GRACE_SECONDS
+    claimed = []
+    for bucket, key in keys_by_bucket.items():
+        for member in await r.zrangebyscore(key, "-inf", cutoff):
+            score = await _claim_expired_script(keys=[key], args=[member, cutoff])
+            if score:
+                claimed.append((int(member), bucket, float(score)))
+    return claimed
+
+
+async def claim_expired_queue_entries() -> list[tuple[int, str, float]]:
+    """ورودی‌های منقضیِ صفِ ۱به۱ رو برمی‌داره: (user_id, جنسیت، زمانِ ورود)."""
+    claimed = await _claim_expired(
+        {g: KEY_WAITING_QUEUE_BY_GENDER.format(gender=g) for g in PARTNER_GENDERS}, QUEUE_TIMEOUT_SECONDS
+    )
+    for user_id, _, _ in claimed:
+        await r.delete(KEY_USER_DESIRED_GENDER.format(user_id=user_id))
+    return claimed
+
+
+async def restore_queue_entry(user_id: int, gender: str, score: float) -> None:
+    """برای وقتی تسویه شکست خورده، تا دورِ بعد دوباره تلاش بشه."""
+    await r.zadd(KEY_WAITING_QUEUE_BY_GENDER.format(gender=gender), {str(user_id): score})
 
 
 async def get_queue_wait_seconds(user_id: int) -> Optional[float]:
@@ -976,19 +1006,12 @@ async def peek_oldest_room_join_candidate(
     return (best[0], best[1]) if best else None
 
 
-async def purge_stale_room_join_queue() -> int:
-    """ورودی‌های منقضی‌شده‌ی صفِ عضویتِ اتاق رو پاک می‌کنه (حفاظت در
-    برابرِ ریستارتِ ربات، مثلِ purge_stale_queue_entries برای صفِ ۱به۱)."""
-    import time
-
-    cutoff = time.time() - ROOM_JOIN_TIMEOUT_SECONDS
-    total = 0
-    for gender in ("male", "female", "any"):
-        removed = await r.zremrangebyscore(
-            KEY_ROOM_JOIN_QUEUE_BY_GENDER.format(gender=gender), "-inf", cutoff
-        )
-        total += removed
-    return total
+async def claim_expired_room_joins() -> list[tuple[int, str, float]]:
+    """مثلِ claim_expired_queue_entries برای صفِ عضویتِ اتاق."""
+    return await _claim_expired(
+        {g: KEY_ROOM_JOIN_QUEUE_BY_GENDER.format(gender=g) for g in ("male", "female", "any")},
+        ROOM_JOIN_TIMEOUT_SECONDS,
+    )
 
 
 # آینه‌ی active_room_id در Redis. Postgres همچنان source-of-truthه؛

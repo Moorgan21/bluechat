@@ -188,6 +188,33 @@ async def _queue_timeout_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         logger.warning("امکان اطلاع‌رسانیِ timeout صف به user_id=%s وجود نداشت.", user_id)
 
 
+async def sweep_expired_queue(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """کسایی که تایمرشون گم شده (ری‌استارتِ ربات) رو از صف درمیاره، سکه‌شون
+    رو برمی‌گردونه و خبرشون می‌ده."""
+    for user_id, gender, score in await rc.claim_expired_queue_entries():
+        try:
+            if await rc.pop_chat_payer(user_id):
+                try:
+                    await refund_coins(user_id, rc.CHAT_COIN_COST, "search_timeout_refund")
+                except Exception:
+                    await rc.set_chat_payer(user_id)
+                    raise
+        except Exception:
+            logger.exception("بازگشتِ سکه‌ی صف برای user_id=%s شکست خورد؛ بعداً دوباره.", user_id)
+            await rc.restore_queue_entry(user_id, gender, score)
+            continue
+
+        await _unpin_queue_message(user_id, context)
+        try:
+            await context.bot.send_message(
+                user_id,
+                "❌ متاسفانه کسی پیدا نشد. می‌تونی دوباره امتحان کنی.",
+                reply_markup=main_reply_keyboard(),
+            )
+        except TelegramError:
+            logger.warning("امکان اطلاع‌رسانیِ timeout صف به user_id=%s وجود نداشت.", user_id)
+
+
 async def start_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """هندلر /start و دکمه‌ی «وصل کن به یه ناشناس!». قبل از ورود به چت،
     کامل‌بودن پروفایل (نام/جنسیت/سن) رو چک می‌کنه؛ در صورت ناقص‌بودن
