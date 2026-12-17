@@ -1,0 +1,561 @@
+diff --git a/db/__init__.py b/db/__init__.py
+index 26d849c..ed4e991 100644
+--- a/db/__init__.py
++++ b/db/__init__.py
+@@ -60,7 +60,9 @@ from .queries import (
+     ban_user,
+     block_sender,
+     clear_photo_file_id,
++    create_chat_report,
+     create_chat_room,
++    create_profile_report,
+     deduct_coins,
+     delete_chat_room,
+     delete_reaction_tag,
+@@ -78,6 +80,7 @@ from .queries import (
+     get_user_profile_snapshot,
+     grant_referral_bonus,
+     grant_report_reward,
++    has_chat_report,
+     increment_total_chats,
+     is_profile_report_decided,
+     is_report_decided,
+@@ -137,7 +140,9 @@ __all__ = [
+     "ban_user",
+     "block_sender",
+     "clear_photo_file_id",
++    "create_chat_report",
+     "create_chat_room",
++    "create_profile_report",
+     "deduct_coins",
+     "delete_chat_room",
+     "delete_reaction_tag",
+@@ -155,6 +160,7 @@ __all__ = [
+     "get_user_profile_snapshot",
+     "grant_referral_bonus",
+     "grant_report_reward",
++    "has_chat_report",
+     "increment_total_chats",
+     "is_profile_report_decided",
+     "is_report_decided",
+diff --git a/db/queries.py b/db/queries.py
+index 9236cfa..3db9013 100644
+--- a/db/queries.py
++++ b/db/queries.py
+@@ -20,7 +20,7 @@ get_or_create_user که برای استفاده‌ی مشترک بینِ چند
+ تراکنش، session رو از بیرون می‌گیره.
+ """
+ 
+-from datetime import datetime
++from datetime import datetime, timedelta
+ from typing import Awaitable, Callable
+ 
+ from geoalchemy2.functions import ST_MakePoint, ST_SetSRID
+@@ -39,6 +39,7 @@ from .models import (
+     ReactionLog,
+     ReactionTag,
+     Report,
++    ReportReason,
+     ReportVerdict,
+     RoomGenderPref,
+     RoomStatus,
+@@ -258,6 +259,59 @@ async def update_report_verdict(report_id: int, verdict: "ReportVerdict", verdic
+             await session.commit()
+ 
+ 
++async def has_chat_report(reporter_id: int, session_id: int) -> bool:
++    async with async_session() as session:
++        result = await session.execute(
++            select(Report.id).where(Report.reporter_id == reporter_id, Report.session_id == session_id).limit(1)
++        )
++        return result.scalar_one_or_none() is not None
++
++
++async def create_chat_report(
++    reporter_id: int, reported_id: int, session_id: int | None, reason: ReportReason
++) -> int | None:
++    """هر کاربر برای هر گفتگو فقط یه گزارش داره (چه تک‌پیام چه کلِ
++    گفتگو)، وگرنه از یه چت می‌شه چند اخطار و چند پاداش گرفت. None یعنی
++    قبلاً ثبت شده. قفلِ ردیفِ گزارش‌دهنده جلوی ثبتِ هم‌زمان رو می‌گیره."""
++    async with async_session() as session, session.begin():
++        await session.get(User, reporter_id, with_for_update=True)
++        if session_id is not None:
++            result = await session.execute(
++                select(Report.id).where(Report.reporter_id == reporter_id, Report.session_id == session_id).limit(1)
++            )
++            if result.scalar_one_or_none() is not None:
++                return None
++        report = Report(session_id=session_id, reporter_id=reporter_id, reported_id=reported_id, reason=reason)
++        session.add(report)
++        await session.flush()
++        return report.id
++
++
++async def create_profile_report(reporter_id: int, reported_id: int) -> int | None:
++    """None یعنی نباید گزارشِ تازه ثبت بشه: کاربر از قبل بن شده، یا همین
++    گزارش‌دهنده توی ۲۴ ساعتِ گذشته همین پروفایل رو گزارش داده."""
++    async with async_session() as session, session.begin():
++        await session.get(User, reporter_id, with_for_update=True)
++        reported = await session.get(User, reported_id)
++        if reported is None or reported.is_banned:
++            return None
++        result = await session.execute(
++            select(ProfileReport.id)
++            .where(
++                ProfileReport.reporter_id == reporter_id,
++                ProfileReport.reported_id == reported_id,
++                ProfileReport.created_at > func.now() - timedelta(hours=24),
++            )
++            .limit(1)
++        )
++        if result.scalar_one_or_none() is not None:
++            return None
++        report = ProfileReport(reporter_id=reporter_id, reported_id=reported_id)
++        session.add(report)
++        await session.flush()
++        return report.id
++
++
+ async def is_report_decided(report_id: int) -> bool:
+     async with async_session() as session:
+         report = await session.get(Report, report_id)
+diff --git a/handlers/anon_note.py b/handlers/anon_note.py
+index bd104a7..a8adb83 100644
+--- a/handlers/anon_note.py
++++ b/handlers/anon_note.py
+@@ -22,6 +22,7 @@ from telegram.error import TelegramError
+ from telegram.ext import ContextTypes
+ 
+ import redis_client as rc
++from handlers import pending
+ from db import block_sender, get_user_by_referral_code, is_sender_blocked
+ from keyboards import note_reply_keyboard
+ 
+@@ -179,6 +180,7 @@ async def handle_direct_msg_button(update: Update, context: ContextTypes.DEFAULT
+         return
+ 
+     context.user_data["awaiting_direct_msg_target"] = target_id
++    await pending.remember(context, sender_id)
+     from keyboards import cancel_keyboard
+     await query.message.reply_text(
+         "✍️ پیامت رو بنویس (متن، عکس، ویس و ...) — شناسه‌ی عمومیت برای مقصد نمایش داده می‌شه:",
+@@ -210,6 +212,7 @@ async def handle_reply_button(update: Update, context: ContextTypes.DEFAULT_TYPE
+         return
+ 
+     await rc.set_awaiting_reply(owner_id, note_id)
++    await pending.remember(context, owner_id)
+ 
+     cancel_keyboard = InlineKeyboardMarkup(
+         [[InlineKeyboardButton("❌ لغو پاسخ", callback_data="notereplycancel")]]
+diff --git a/handlers/chat/relay.py b/handlers/chat/relay.py
+index 3a903ca..e0ea8ac 100644
+--- a/handlers/chat/relay.py
++++ b/handlers/chat/relay.py
+@@ -33,6 +33,19 @@ from keyboards import main_reply_keyboard
+ logger = logging.getLogger(__name__)
+ 
+ 
++OLD_CHAT_TEXT = "این پیام مالِ یه گفتگوی قبلیه."
++
++
++async def _linked_in_current_chat(user_id: int, message_id: int, partner_id: int) -> int | None:
++    """message_idِ معادل رو فقط وقتی برمی‌گردونه که لینک مالِ همین طرفِ
++    فعلی باشه. لینک‌ها ۴۸ ساعت می‌مونن، پس پیامِ یه چتِ قبلی نباید روی
++    طرفِ جدید اعمال بشه."""
++    linked = await rc.get_linked_message(user_id, message_id)
++    if linked is None or linked[0] != partner_id:
++        return None
++    return linked[1]
++
++
+ async def relay_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+     user_id = update.effective_user.id
+     partner_id = await rc.get_partner(user_id)
+@@ -54,8 +67,10 @@ async def relay_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
+         replied_mid = msg.reply_to_message.message_id
+         if await rc.is_own_message(user_id, replied_mid):
+             linked = await rc.get_linked_message(user_id, replied_mid)
+-            if linked:
+-                _, partner_msg_id = linked
++            if linked and linked[0] != partner_id:
++                await update.message.reply_text(OLD_CHAT_TEXT)
++            elif linked:
++                partner_msg_id = linked[1]
+                 try:
+                     await context.bot.delete_message(partner_id, partner_msg_id)
+                 except TelegramError:
+@@ -82,6 +97,12 @@ async def relay_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
+     if msg.text and msg.text.strip().lower() in ("گزارش", "report") and msg.reply_to_message:
+         from handlers.report import handle_message_report_reply
+ 
++        replied_mid = msg.reply_to_message.message_id
++        if not await rc.is_own_message(user_id, replied_mid):
++            if await _linked_in_current_chat(user_id, replied_mid, partner_id) is None:
++                await update.message.reply_text("فقط پیام‌های طرفِ فعلیِ گفتگو رو می‌شه گزارش داد.")
++                return
++
+         await handle_message_report_reply(update, context, partner_id, msg.reply_to_message)
+         return
+ 
+@@ -90,9 +111,8 @@ async def relay_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
+     # اگه کاربر به پیامی ریپلای کرده، ID معادل اون پیام در چت پارتنر رو پیدا می‌کنیم
+     reply_params = None
+     if msg.reply_to_message:
+-        linked = await rc.get_linked_message(user_id, msg.reply_to_message.message_id)
+-        if linked is not None:
+-            _, partner_msg_id = linked
++        partner_msg_id = await _linked_in_current_chat(user_id, msg.reply_to_message.message_id, partner_id)
++        if partner_msg_id is not None:
+             reply_params = ReplyParameters(message_id=partner_msg_id)
+ 
+     secure = await rc.is_secure_chat(user_id)
+@@ -163,12 +183,10 @@ async def relay_edit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
+     if partner_id is None:
+         return
+ 
+-    linked = await rc.get_linked_message(user_id, msg.message_id)
+-    if linked is None:
++    partner_msg_id = await _linked_in_current_chat(user_id, msg.message_id, partner_id)
++    if partner_msg_id is None:
+         return
+ 
+-    _, partner_msg_id = linked
+-
+     from datetime import datetime, timezone, timedelta
+     edit_time = datetime.now(tz=timezone(timedelta(hours=3, minutes=30)))
+     time_str = edit_time.strftime("%Y-%m-%d %H:%M")
+diff --git a/handlers/pending.py b/handlers/pending.py
+new file mode 100644
+index 0000000..44ba359
+--- /dev/null
++++ b/handlers/pending.py
+@@ -0,0 +1,40 @@
++"""state «منتظرِ متنِ پیام» (دایرکت، ناشناسِ لینک، پاسخ) نباید از جایی که
++ساخته شده بیرون بره؛ وگرنه پیامی که کاربر برای یکی دیگه می‌نویسه به
++گیرنده‌ی قبلی می‌رسه."""
++
++import redis_client as rc
++
++_TARGET_KEYS = ("awaiting_direct_msg_target", "awaiting_note_target")
++_OTHER_KEYS = ("awaiting_new_reaction_tag",)
++_SNAPSHOT_KEY = "pending_compose_context"
++
++CANCELLED_TEXT = "⚠️ وضعیتِ گفتگوت عوض شده، پس پیامِ قبلی لغو شد و این پیام جایی فرستاده نشد."
++
++
++async def _current_place(user_id: int) -> tuple:
++    room_id = await rc.get_active_room(user_id)
++    if room_id is not None and await rc.is_room_ui_suppressed(user_id):
++        room_id = None
++    return (await rc.get_partner(user_id), room_id)
++
++
++async def remember(context, user_id: int) -> None:
++    """موقعِ ساختنِ state صدا زده می‌شه."""
++    context.user_data[_SNAPSHOT_KEY] = await _current_place(user_id)
++
++
++async def clear(context, user_id: int) -> None:
++    for key in (*_TARGET_KEYS, *_OTHER_KEYS, _SNAPSHOT_KEY):
++        context.user_data.pop(key, None)
++    await rc.clear_awaiting_reply(user_id)
++
++
++async def drop_if_stale(context, user_id: int) -> bool:
++    """True یعنی یه state قدیمی لغو شد و پیامِ فعلی نباید جایی بره."""
++    waiting = any(context.user_data.get(k) is not None for k in _TARGET_KEYS)
++    if not waiting and not await rc.has_awaiting_reply(user_id):
++        return False
++    if context.user_data.get(_SNAPSHOT_KEY) == await _current_place(user_id):
++        return False
++    await clear(context, user_id)
++    return True
+diff --git a/handlers/report.py b/handlers/report.py
+index c2d584f..f1c7ea9 100644
+--- a/handlers/report.py
++++ b/handlers/report.py
+@@ -39,12 +39,14 @@ from telegram.error import TelegramError
+ from telegram.ext import ContextTypes
+ 
+ import redis_client as rc
+-from db import Report, ReportReason, async_session
++from db import ReportReason, create_chat_report, has_chat_report
+ from keyboards import message_report_reason_keyboard, report_reason_keyboard
+ from verdict_notify import notify_chat_verdict, notify_profile_verdict
+ 
+ logger = logging.getLogger(__name__)
+ 
++ALREADY_REPORTED_TEXT = "ℹ️ این گفتگو رو قبلاً گزارش دادی."
++
+ 
+ async def handle_message_report_reply(
+     update: Update, context: ContextTypes.DEFAULT_TYPE, partner_id: int, replied_message
+@@ -83,7 +85,7 @@ async def message_report_reason_callback(update: Update, context: ContextTypes.D
+     # format: msgreport:reason:<code>:<token>
+     _, _, reason_code, token = query.data.split(":")
+     report_context = await rc.pop_message_report_context(token)
+-    if report_context is None:
++    if report_context is None or report_context["reporter_id"] != query.from_user.id:
+         await query.edit_message_text("⚠️ این درخواستِ گزارش دیگه معتبر نیست (منقضی شده).")
+         return
+ 
+@@ -92,17 +94,10 @@ async def message_report_reason_callback(update: Update, context: ContextTypes.D
+     session_id = report_context["session_id"]
+     message_excerpt = report_context["message_excerpt"]
+ 
+-    async with async_session() as session:
+-        report = Report(
+-            session_id=session_id,
+-            reporter_id=reporter_id,
+-            reported_id=reported_id,
+-            reason=ReportReason(reason_code),
+-        )
+-        session.add(report)
+-        await session.commit()
+-        await session.refresh(report)
+-        report_id = report.id
++    report_id = await create_chat_report(reporter_id, reported_id, session_id, ReportReason(reason_code))
++    if report_id is None:
++        await query.edit_message_text(ALREADY_REPORTED_TEXT)
++        return
+ 
+     await query.edit_message_text(
+         "✅ گزارشِ این پیام ثبت شد و در حال بررسی توسطِ سیستمِ قضاوتِ ماست... ⏳"
+@@ -160,6 +155,10 @@ async def start_report_after_chat(update: Update, context: ContextTypes.DEFAULT_
+         await query.message.reply_text("ℹ️ این گفتگو هیچ پیامی نداشت؛ چیزی برای گزارش‌دادن وجود نداره.")
+         return
+ 
++    if session_id is not None and await has_chat_report(reporter_id, session_id):
++        await query.message.reply_text(ALREADY_REPORTED_TEXT)
++        return
++
+     keyboard = report_reason_keyboard(chat_ref_token)
+     await query.message.reply_text("دلیل گزارش رو انتخاب کن:", reply_markup=keyboard)
+ 
+@@ -181,17 +180,10 @@ async def report_reason_callback(update: Update, context: ContextTypes.DEFAULT_T
+         return
+     reported_id, session_id = target
+ 
+-    async with async_session() as session:
+-        report = Report(
+-            session_id=session_id,
+-            reporter_id=reporter_id,
+-            reported_id=reported_id,
+-            reason=ReportReason(reason_code),
+-        )
+-        session.add(report)
+-        await session.commit()
+-        await session.refresh(report)
+-        report_id = report.id
++    report_id = await create_chat_report(reporter_id, reported_id, session_id, ReportReason(reason_code))
++    if report_id is None:
++        await query.edit_message_text(ALREADY_REPORTED_TEXT)
++        return
+ 
+     await query.edit_message_text(
+         "✅ گزارش شما ثبت شد و در حال بررسی توسطِ سیستمِ قضاوتِ ماست... ⏳"
+@@ -215,7 +207,7 @@ async def handle_profile_report(update: Update, context: ContextTypes.DEFAULT_TY
+     اگه واقعاً محتوای نامناسب داشت، کاربر بلافاصله بلاک و گزارش‌دهنده
+     ۵ سکه پاداش می‌گیره؛ اگه گزارش اشتباه بود، گزارش‌دهنده یک اخطار
+     می‌گیره."""
+-    from db import ProfileReport, get_user_by_referral_code, get_user_profile_snapshot
++    from db import create_profile_report, get_user_by_referral_code, get_user_profile_snapshot
+     from profile_judge import judge_profile_report
+ 
+     query = update.callback_query
+@@ -237,12 +229,10 @@ async def handle_profile_report(update: Update, context: ContextTypes.DEFAULT_TY
+         await query.message.reply_text("پروفایلِ این کاربر در دسترس نیست.")
+         return
+ 
+-    async with async_session() as session:
+-        profile_report = ProfileReport(reporter_id=reporter_id, reported_id=reported_id)
+-        session.add(profile_report)
+-        await session.commit()
+-        await session.refresh(profile_report)
+-        profile_report_id = profile_report.id
++    profile_report_id = await create_profile_report(reporter_id, reported_id)
++    if profile_report_id is None:
++        await query.message.reply_text("ℹ️ این پروفایل قبلاً گزارش یا رسیدگی شده. فعلاً نمی‌شه دوباره گزارشش داد.")
++        return
+ 
+     await query.message.reply_text("🚩 گزارشِ پروفایل ثبت شد و در حال بررسی توسطِ سیستمِ قضاوتِ ماست... ⏳")
+ 
+diff --git a/main.py b/main.py
+index 3c8cb84..3154006 100644
+--- a/main.py
++++ b/main.py
+@@ -53,6 +53,7 @@ import redis_client as rc
+ import metrics
+ import spam_guard
+ from db import init_db, get_or_create_user, async_session, is_sender_blocked, is_user_banned, refund_coins
++from handlers import pending
+ from handlers import anon_note, chat, chatroom, coins, menu, nearby, profile, public_profile, report, search, settings
+ 
+ logging.basicConfig(
+@@ -163,6 +164,7 @@ async def _handle_direct_link(update: Update, context: ContextTypes.DEFAULT_TYPE
+         return
+ 
+     context.user_data["awaiting_note_target"] = target_id
++    await pending.remember(context, requester_id)
+     from keyboards import cancel_keyboard
+ 
+     await update.message.reply_text(
+@@ -260,6 +262,11 @@ async def reject_spam_blocked_commands(update: Update, context: ContextTypes.DEF
+         raise ApplicationHandlerStop
+ 
+ 
++async def clear_pending_on_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
++    if update.effective_user:
++        await pending.clear(context, update.effective_user.id)
++
++
+ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+     text = update.message.text or ""
+     user_id = update.effective_user.id
+@@ -273,6 +280,13 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
+         await update.message.reply_text(f"⚠️ خیلی سریع پیام می‌فرستی! {secs} ثانیه صبر کن.")
+         return
+ 
++    # زدنِ دکمه‌ی منو یعنی کاربر از نوشتنِ پیام منصرف شده
++    if text in REPLY_KEYBOARD_ROUTES or text in IN_CHAT_KEYBOARD_ROUTES or text in IN_ROOM_KEYBOARD_ROUTES:
++        await pending.clear(context, user_id)
++    elif await pending.drop_if_stale(context, user_id):
++        await update.message.reply_text(pending.CANCELLED_TEXT)
++        return
++
+     # اول onboarding (تکمیل اجباری پروفایل) چون همه‌چیز دیگه باید صبر کنه
+     if await profile.handle_onboarding_text_input(update, context):
+         return
+@@ -372,6 +386,10 @@ async def media_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
+         await update.message.reply_text(f"⚠️ خیلی سریع پیام می‌فرستی! {secs} ثانیه صبر کن.")
+         return
+ 
++    if await pending.drop_if_stale(context, user_id):
++        await update.message.reply_text(pending.CANCELLED_TEXT)
++        return
++
+     direct_target_id = context.user_data.pop("awaiting_direct_msg_target", None)
+     if direct_target_id is not None:
+         try:
+@@ -425,6 +443,9 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
+             secs = await spam_guard.remaining_block(update.effective_user.id)
+             await update.callback_query.answer(f"⚠️ خیلی سریع! {secs} ثانیه صبر کن.", show_alert=True)
+             return
++        # هر دکمه‌ای یعنی کاربر رفته سراغِ کارِ دیگه؛ اگه خودِ دکمه state
++        # تازه‌ای بخواد، هندلرش دوباره می‌سازه.
++        await pending.clear(context, update.effective_user.id)
+ 
+     if data.startswith("delhist:"):
+         await chat.handle_delete_history_callback(update, context)
+@@ -664,6 +685,12 @@ def main() -> None:
+         MessageHandler(filters.UpdateType.MESSAGE & filters.COMMAND, reject_spam_blocked_commands), group=-2
+     )
+ 
++    # گروهِ جدا (قبل از گیت‌ها و خودِ کامندها): کامند state نوشتنِ
++    # پیام رو لغو می‌کنه. /start direct_... بعدش خودش دوباره می‌سازه.
++    app.add_handler(
++        MessageHandler(filters.UpdateType.MESSAGE & filters.COMMAND, clear_pending_on_command), group=-3
++    )
++
+     # گروهِ -1: قبل از هر چیزِ دیگه‌ای اجرا می‌شه (کامندها/پیام‌ها/
+     # callback query‌ها، همه با یه MessageHandler(filters.ALL) و یه
+     # CallbackQueryHandler پوشش داده می‌شن، نه با شرکت‌دادنِ تک‌تکِ
+diff --git a/redis_client.py b/redis_client.py
+index 72d4b89..65e654d 100644
+--- a/redis_client.py
++++ b/redis_client.py
+@@ -577,6 +577,10 @@ async def pop_awaiting_reply(owner_id: int) -> Optional[str]:
+     return note_id
+ 
+ 
++async def has_awaiting_reply(owner_id: int) -> bool:
++    return bool(await r.exists(KEY_AWAITING_REPLY.format(owner_id=owner_id)))
++
++
+ async def clear_awaiting_reply(owner_id: int) -> None:
+     await r.delete(KEY_AWAITING_REPLY.format(owner_id=owner_id))
+ 
+diff --git a/tests/test_message_report.py b/tests/test_message_report.py
+index 0411d5c..1b817a7 100644
+--- a/tests/test_message_report.py
++++ b/tests/test_message_report.py
+@@ -73,6 +73,7 @@ async def test_reply_report_on_partner_message_shows_reason_keyboard(make_user):
+     b = await make_user()
+     await rc.set_partner(a.id, b.id)
+     # علامت‌گذاری نشده به‌عنوانِ پیامِ a، پس یعنی پیامِ رله‌شده‌ی partner است
++    await rc.link_messages(b.id, 41, a.id, 42)
+ 
+     update = _make_reply_update(a.id, "گزارش", 42)
+     await chat_relay.relay_message(update, _make_context())
+diff --git a/tests/test_stale_state.py b/tests/test_stale_state.py
+new file mode 100644
+index 0000000..e6ec08b
+--- /dev/null
++++ b/tests/test_stale_state.py
+@@ -0,0 +1,66 @@
++"""گزارشِ تکراری، لینکِ پیامِ چتِ قبلی، و state قدیمیِ «منتظرِ پیام»."""
++
++from unittest.mock import AsyncMock, MagicMock
++
++from sqlalchemy import delete
++
++import db
++import redis_client as rc
++from handlers import pending
++from handlers.chat import relay as chat_relay
++
++
++async def test_one_report_per_session(make_user):
++    a, b = await make_user(), await make_user()
++    async with db.async_session() as session:
++        chat = db.ChatSession(user_a_id=a.id, user_b_id=b.id)
++        session.add(chat)
++        await session.commit()
++    try:
++        assert await db.create_chat_report(a.id, b.id, chat.id, db.ReportReason.spam) is not None
++        assert await db.create_chat_report(a.id, b.id, chat.id, db.ReportReason.abuse) is None
++    finally:
++        async with db.async_session() as session:
++            await session.execute(delete(db.Report).where(db.Report.session_id == chat.id))
++            await session.execute(delete(db.ChatSession).where(db.ChatSession.id == chat.id))
++            await session.commit()
++
++
++async def test_profile_report_not_repeated(make_user):
++    a, b = await make_user(), await make_user()
++    try:
++        assert await db.create_profile_report(a.id, b.id) is not None
++        assert await db.create_profile_report(a.id, b.id) is None
++    finally:
++        async with db.async_session() as session:
++            await session.execute(delete(db.ProfileReport).where(db.ProfileReport.reporter_id == a.id))
++            await session.commit()
++
++
++async def test_edit_of_old_chat_message_does_not_reach_new_partner(make_user):
++    a, old, new = await make_user(), await make_user(), await make_user()
++    await rc.link_messages(a.id, 10, old.id, 20)
++    await rc.set_partner(a.id, new.id)
++    update = MagicMock()
++    update.edited_message.text = "secret"
++    update.edited_message.message_id = 10
++    update.edited_message.from_user.id = a.id
++    context = MagicMock()
++    context.bot.edit_message_text = AsyncMock()
++
++    await chat_relay.relay_edit(update, context)
++
++    context.bot.edit_message_text.assert_not_awaited()
++
++
++async def test_pending_message_dropped_after_new_match(make_user):
++    a, target, partner = await make_user(), await make_user(), await make_user()
++    context = MagicMock()
++    context.user_data = {"awaiting_direct_msg_target": target.id}
++    await pending.remember(context, a.id)
++    assert not await pending.drop_if_stale(context, a.id)
++
++    await rc.set_partner(a.id, partner.id)
++
++    assert await pending.drop_if_stale(context, a.id)
++    assert "awaiting_direct_msg_target" not in context.user_data

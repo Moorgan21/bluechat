@@ -159,7 +159,9 @@ async def relay_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             await rc.increment_chat_msg_count(user_id, partner_id)
 
             # ذخیره‌ی متنِ پیام در Postgres (فقط برای امکانِ قضاوتِ AI در
-            # صورت گزارش‌شدن). محتوای مدیا ذخیره نمی‌شه، فقط نوعش.
+            # صورت گزارش‌شدن). خودِ مدیا ذخیره نمی‌شه، فقط نوعش؛ ولی کپشنِ
+            # عکس/ویدیو/ویس/... هم متنِ کاربره و همراهِ نوعِ مدیا ثبت می‌شه،
+            # وگرنه می‌شد توهین رو توی کپشن نوشت و قاضی فقط «ارسال photo» می‌دید.
             if session_id is not None:
                 content_type = "text" if msg.text else (
                     "photo" if msg.photo else
@@ -172,7 +174,7 @@ async def relay_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                     "animation" if msg.animation else "other"
                 )
                 await store_chat_message(
-                    session_id, user_id, msg.text if msg.text else None, content_type
+                    session_id, user_id, msg.text or msg.caption or None, content_type
                 )
 
     except TelegramError:

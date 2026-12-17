@@ -149,16 +149,16 @@ class ChatSession(Base):
 
 class ChatMessage(Base):
     """متن پیام‌های هر گفتگو، برای قضاوتِ AI هنگام گزارش و برای پاک‌سازیِ
-    خودکارِ دوره‌ای (هر ۲۴ ساعت) یا پاک‌سازیِ دستی با تایید دوطرفه. فقط
-    پیام‌های متنی ذخیره می‌شن، مدیا فقط با یه برچسبِ نوع بدون محتوای
-    واقعی تا هم داده کمتر بمونه هم حریمِ خصوصی حفظ بشه."""
+    خودکارِ دوره‌ای (هر ۲۴ ساعت) یا پاک‌سازیِ دستی با تایید دوطرفه. متنِ
+    پیام‌ها و کپشنِ مدیا ذخیره می‌شه؛ خودِ فایلِ مدیا نه، فقط برچسبِ نوعش،
+    تا هم داده کمتر بمونه هم حریمِ خصوصی حفظ بشه."""
 
     __tablename__ = "chat_messages"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     session_id: Mapped[int] = mapped_column(ForeignKey("chat_sessions.id"))
     sender_id: Mapped[int] = mapped_column(BigInteger)
-    content: Mapped[str | None] = mapped_column(Text, nullable=True)  # متن پیام (اگه متنی بود)
+    content: Mapped[str | None] = mapped_column(Text, nullable=True)  # متن پیام، یا کپشنِ مدیا
     content_type: Mapped[str] = mapped_column(String(32), default="text")  # text/photo/voice/...
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 

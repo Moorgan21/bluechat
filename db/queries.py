@@ -155,8 +155,9 @@ async def is_sender_blocked(owner_id: int, sender_id: int) -> bool:
 async def store_chat_message(
     session_id: int, sender_id: int, content: str | None, content_type: str = "text"
 ) -> None:
-    """یه پیام از یک گفتگوی فعال رو در Postgres ذخیره می‌کنه. فقط برای
-    پیام‌های متنی محتوای واقعی نگه داشته می‌شه؛ برای مدیا فقط نوعش."""
+    """یه پیام از یک گفتگوی فعال رو در Postgres ذخیره می‌کنه. برای پیام‌های
+    متنی، متن؛ برای مدیا، نوعش (و کپشنش اگه داشته باشه) نگه داشته می‌شه،
+    نه خودِ فایل."""
     async with async_session() as session:
         session.add(
             ChatMessage(

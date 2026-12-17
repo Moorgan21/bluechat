@@ -1,0 +1,1103 @@
+diff --git a/ban_enforcement.py b/ban_enforcement.py
+index bc29e7f..4522acd 100644
+--- a/ban_enforcement.py
++++ b/ban_enforcement.py
+@@ -29,7 +29,7 @@ from telegram import Bot
+ from telegram.error import TelegramError
+ 
+ import redis_client as rc
+-from db import ChatSession, async_session, remove_banned_user_from_room
++from db import ChatRoom, ChatSession, RoomStatus, User, async_session, remove_banned_user_from_room
+ from keyboards import main_reply_keyboard
+ 
+ logger = logging.getLogger(__name__)
+@@ -44,6 +44,21 @@ async def enforce_ban(bot: Bot, user_id: int) -> None:
+     await _remove_from_room(bot, user_id)
+ 
+ 
++async def enforce_min_age(bot: Bot, user_id: int) -> None:
++    """کاربری که سنِ ثبت‌شده‌ش از حداقل کمتره رو از صف، چتِ ۱به۱ و اتاق
++    بیرون میاره. پیام به بقیه عمداً دلیل (سن) رو نمی‌گه. تکرارش بی‌ضرره."""
++    await _leave_queues(user_id)
++    await _close_active_1to1_chat(bot, user_id, "ℹ️ این گفتگو به‌صورتِ خودکار توسطِ سیستم بسته شد.")
++
++    async with async_session() as session:
++        user = await session.get(User, user_id)
++        room = await session.get(ChatRoom, user.active_room_id) if user and user.active_room_id else None
++    # owner بعد از بسته‌شدنِ اتاق عضوش می‌مونه؛ دوباره به اعضا پیام نده
++    if room is None or (room.owner_id == user_id and room.status != RoomStatus.open):
++        return
++    await _remove_from_room(bot, user_id, neutral=True)
++
++
+ async def _leave_queues(user_id: int) -> None:
+     """کاربرِ بن‌شده نباید توی صفِ ۱به۱ یا صفِ عضویتِ اتاق بمونه، وگرنه
+     ممکنه به یه نفرِ دیگه وصل بشه."""
+@@ -54,7 +69,9 @@ async def _leave_queues(user_id: int) -> None:
+         await rc.dequeue_room_join(user_id, desired)
+ 
+ 
+-async def _close_active_1to1_chat(bot: Bot, user_id: int) -> None:
++async def _close_active_1to1_chat(
++    bot: Bot, user_id: int, text: str = "🚫 طرفِ مقابل توسطِ سیستم بن شد و چت به‌صورتِ خودکار بسته شد."
++) -> None:
+     ended = await rc.end_chat(user_id)
+     if ended is None:
+         return
+@@ -71,14 +88,14 @@ async def _close_active_1to1_chat(bot: Bot, user_id: int) -> None:
+     try:
+         await bot.send_message(
+             partner_id,
+-            "🚫 طرفِ مقابل توسطِ سیستم بن شد و چت به‌صورتِ خودکار بسته شد.",
++            text,
+             reply_markup=main_reply_keyboard(),
+         )
+     except TelegramError:
+         logger.warning("امکانِ اطلاع‌رسانیِ پایانِ چت به partner_id=%s وجود نداشت.", partner_id)
+ 
+ 
+-async def _remove_from_room(bot: Bot, user_id: int) -> None:
++async def _remove_from_room(bot: Bot, user_id: int, neutral: bool = False) -> None:
+     result = await remove_banned_user_from_room(user_id)
+     if result is None:
+         return
+@@ -87,7 +104,12 @@ async def _remove_from_room(bot: Bot, user_id: int) -> None:
+     outcome = result["outcome"]
+     remaining_member_ids = result["remaining_member_ids"]
+ 
+-    if outcome == "owner_banned":
++    if neutral:
++        text = (
++            "ℹ️ یه عضو توسطِ سیستم از اتاق خارج شد."
++            if outcome == "member_banned" else "ℹ️ این اتاق توسطِ سیستم بسته شد."
++        )
++    elif outcome == "owner_banned":
+         text = "🚫 سازنده‌ی این اتاق توسطِ سیستم بن شد و اتاق بسته شد."
+     elif outcome == "member_banned_last":
+         text = "🚫 یه عضو توسطِ سیستم بن شد؛ چون آخرین عضوِ اتاق بود، اتاق بسته شد."
+diff --git a/db/__init__.py b/db/__init__.py
+index 73ecb79..34b01a7 100644
+--- a/db/__init__.py
++++ b/db/__init__.py
+@@ -60,6 +60,7 @@ from .queries import (
+     ban_user,
+     block_sender,
+     clear_photo_file_id,
++    clear_photo_if_invalid,
+     create_chat_report,
+     create_chat_room,
+     create_profile_report,
+@@ -88,6 +89,9 @@ from .queries import (
+     is_report_decided,
+     is_sender_blocked,
+     is_user_banned,
++    is_user_underage,
++    list_underage_user_ids,
++    MIN_AGE,
+     join_chat_room,
+     kick_room_member,
+     leave_chat_room,
+@@ -142,6 +146,7 @@ __all__ = [
+     "ban_user",
+     "block_sender",
+     "clear_photo_file_id",
++    "clear_photo_if_invalid",
+     "create_chat_report",
+     "create_chat_room",
+     "create_profile_report",
+@@ -170,6 +175,9 @@ __all__ = [
+     "is_report_decided",
+     "is_sender_blocked",
+     "is_user_banned",
++    "is_user_underage",
++    "list_underage_user_ids",
++    "MIN_AGE",
+     "join_chat_room",
+     "kick_room_member",
+     "leave_chat_room",
+diff --git a/db/queries.py b/db/queries.py
+index 5586219..eec8e0d 100644
+--- a/db/queries.py
++++ b/db/queries.py
+@@ -206,14 +206,25 @@ async def mark_session_history_deleted(session_id: int) -> None:
+ 
+ async def purge_old_chat_messages(older_than_hours: int = 24) -> int:
+     """تمام پیام‌های متنیِ قدیمی‌تر از X ساعت رو حذف می‌کنه (پاک‌سازیِ
+-    دوره‌ای خودکار، مستقل از پاک‌کردن دستیِ دوطرفه). خروجی: تعداد رکورد
++    دوره‌ای خودکار، مستقل از پاک‌کردن دستیِ دوطرفه). پیام‌های گفتگویی که
++    گزارشِ هنوز-قضاوت‌نشده داره تا ۴۸ ساعت از ثبتِ گزارش می‌مونن، چون
++    worker تا حدودِ یک روز دوباره تلاش می‌کنه. خروجی: تعداد رکورد
+     حذف‌شده."""
+     from datetime import timedelta
+ 
+     cutoff = datetime.utcnow() - timedelta(hours=older_than_hours)
+     async with async_session() as session:
+         result = await session.execute(
+-            select(ChatMessage.id).where(ChatMessage.created_at < cutoff)
++            select(ChatMessage.id).where(
++                ChatMessage.created_at < cutoff,
++                ~select(Report.id)
++                .where(
++                    Report.session_id == ChatMessage.session_id,
++                    Report.verdict == ReportVerdict.pending,
++                    Report.created_at > func.now() - timedelta(hours=48),
++                )
++                .exists(),
++            )
+         )
+         ids = [row[0] for row in result.all()]
+         if not ids:
+@@ -1105,6 +1116,24 @@ async def is_user_banned(user_id: int) -> bool:
+         return bool(value)
+ 
+ 
++MIN_AGE = 13
++
++
++async def is_user_underage(user_id: int) -> bool:
++    """True فقط اگه سنِ ثبت‌شده کمتر از MIN_AGE باشه (پروفایل‌های قبل از
++    بالا رفتنِ حداقلِ سن). سنِ ثبت‌نشده اینجا False‌ه."""
++    async with async_session() as session:
++        result = await session.execute(select(User.age).where(User.id == user_id))
++        age = result.scalar_one_or_none()
++        return age is not None and age < MIN_AGE
++
++
++async def list_underage_user_ids() -> list[int]:
++    async with async_session() as session:
++        result = await session.execute(select(User.id).where(User.age < MIN_AGE))
++        return list(result.scalars().all())
++
++
+ async def get_user_profile_snapshot(user_id: int) -> dict | None:
+     """اطلاعات فعلی پروفایل یک کاربر (برای ارسال به AI موقع گزارشِ
+     پروفایل) رو برمی‌گردونه."""
+@@ -1235,6 +1264,24 @@ async def update_next_gender_pref(user_id: int, pref: str | None) -> None:
+             await session.commit()
+ 
+ 
++_INVALID_FILE_ID_MARKERS = ("file identifier", "file_id", "file id")
++
++
++async def clear_photo_if_invalid(user_id: int, error: Exception) -> bool:
++    """فقط وقتی عکس رو پاک می‌کنه که تلگرام صریحاً گفته file_id نامعتبره.
++    timeout، قطعیِ شبکه، flood و بقیه‌ی BadRequestها ربطی به عکس ندارن.
++    خروجی: آیا عکس پاک شد."""
++    from telegram.error import BadRequest
++
++    if not isinstance(error, BadRequest):
++        return False
++    message = error.message.lower()
++    if not any(marker in message for marker in _INVALID_FILE_ID_MARKERS):
++        return False
++    await clear_photo_file_id(user_id)
++    return True
++
++
+ async def clear_photo_file_id(user_id: int) -> None:
+     """وقتی تلگرام BadRequest می‌ده، photo_file_id نامعتبر رو از دیتابیس پاک می‌کنه."""
+     async with async_session() as session:
+diff --git a/docker-compose.yml b/docker-compose.yml
+index ebb5b77..5702fc6 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -21,7 +21,15 @@ services:
+       BOT_TOKEN: ${BOT_TOKEN}
+       BOT_USERNAME: ${BOT_USERNAME}
+       GEMINI_API_KEY: ${GEMINI_API_KEY}
++      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
+       GEMINI_RPM: ${GEMINI_RPM:-100}
++      SPAM_MSG_LIMIT: ${SPAM_MSG_LIMIT:-12}
++      SPAM_MSG_WINDOW: ${SPAM_MSG_WINDOW:-5}
++      SPAM_FLOOD_LIMIT: ${SPAM_FLOOD_LIMIT:-30}
++      SPAM_FLOOD_WINDOW: ${SPAM_FLOOD_WINDOW:-30}
++      SPAM_CMD_LIMIT: ${SPAM_CMD_LIMIT:-8}
++      SPAM_CMD_WINDOW: ${SPAM_CMD_WINDOW:-10}
++      SPAM_BLOCK_DURATION: ${SPAM_BLOCK_DURATION:-60}
+       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY}
+       DATABASE_URL: postgresql+asyncpg://bluechat:bluechat@postgres:5432/bluechat
+       READ_DATABASE_URL: ${READ_DATABASE_URL:-}
+@@ -45,6 +53,7 @@ services:
+     environment:
+       BOT_TOKEN: ${BOT_TOKEN}
+       GEMINI_API_KEY: ${GEMINI_API_KEY}
++      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
+       GEMINI_RPM: ${GEMINI_RPM:-100}
+       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY}
+       DATABASE_URL: postgresql+asyncpg://bluechat:bluechat@postgres:5432/bluechat
+diff --git a/handlers/chat/extras.py b/handlers/chat/extras.py
+index 96d5933..be855be 100644
+--- a/handlers/chat/extras.py
++++ b/handlers/chat/extras.py
+@@ -28,7 +28,7 @@ import redis_client as rc
+ from db import (
+     User,
+     async_session,
+-    clear_photo_file_id,
++    clear_photo_if_invalid,
+     has_pending_report_for_session,
+     is_sender_blocked,
+     mark_session_history_deleted,
+@@ -84,8 +84,8 @@ async def show_partner_profile(update: Update, context: ContextTypes.DEFAULT_TYP
+             await context.bot.send_photo(
+                 update.effective_chat.id, partner.photo_file_id, caption=text, reply_markup=keyboard
+             )
+-        except TelegramError:
+-            await clear_photo_file_id(partner_id)
++        except TelegramError as e:
++            await clear_photo_if_invalid(partner_id, e)
+             await update.message.reply_text(text, reply_markup=keyboard)
+     else:
+         await update.message.reply_text(text, reply_markup=keyboard)
+diff --git a/handlers/chat/matching.py b/handlers/chat/matching.py
+index 716906c..803adf2 100644
+--- a/handlers/chat/matching.py
++++ b/handlers/chat/matching.py
+@@ -36,6 +36,7 @@ from db import (
+     get_or_create_user,
+     increment_total_chats,
+     is_user_banned,
++    is_user_underage,
+     refund_coins,
+ )
+ from keyboards import (
+@@ -78,7 +79,7 @@ async def try_match(user_id: int, context: ContextTypes.DEFAULT_TYPE, desired_ge
+         entered, partner_id = await rc.atomic_match_or_enqueue(user_id, desired_gender, excluded)
+         if not entered or partner_id is None or partner_id == rc.ALREADY_PAIRED:
+             break
+-        if not await is_user_banned(partner_id):
++        if not await is_user_banned(partner_id) and not await is_user_underage(partner_id):
+             break
+         await rc.unpair(user_id)
+         # کاربرِ بن‌شده‌ی مانده در صف: از صف درآمده، پس نادیده‌اش بگیر و دوباره بگرد
+@@ -146,7 +147,6 @@ async def try_match(user_id: int, context: ContextTypes.DEFAULT_TYPE, desired_ge
+     for uid in (user_id, partner_id):
+         await context.bot.send_message(uid, text, reply_markup=in_chat_reply_keyboard())
+     metrics.chats_started.inc()
+-    metrics.active_chats.inc()
+     return True
+ 
+ 
+diff --git a/handlers/chat/session.py b/handlers/chat/session.py
+index 61347c3..6cb7051 100644
+--- a/handlers/chat/session.py
++++ b/handlers/chat/session.py
+@@ -48,7 +48,6 @@ async def _end_session_record(session_id: int | None, ended_by: int) -> int | No
+             chat_session.ended_by = ended_by
+             await session.commit()
+     metrics.chats_ended.inc()
+-    metrics.active_chats.dec()
+     return session_id
+ 
+ 
+diff --git a/handlers/chatroom/relay.py b/handlers/chatroom/relay.py
+index f72c91e..7cc5f9b 100644
+--- a/handlers/chatroom/relay.py
++++ b/handlers/chatroom/relay.py
+@@ -131,6 +131,11 @@ async def relay_room_edit(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
+         await rc.clear_active_room(user_id)
+         return
+ 
++    # ویرایش هم مثلِ پیامِ تازه متن به بقیه می‌رسونه، پس همون شرط‌های
++    # relay_room_message رو داره: اتاق باز و فرستنده هنوز عضو.
++    if room.status != RoomStatus.open or user_id not in await get_room_member_ids(room_id):
++        return
++
+     origin = await rc.get_room_msg_origin(room_id, user_id, msg.message_id)
+     if origin != (user_id, msg.message_id):
+         return  # فقط پیامِ اصلیِ خودش قابلِ ویرایشه
+diff --git a/handlers/nearby.py b/handlers/nearby.py
+index d66eee7..235230c 100644
+--- a/handlers/nearby.py
++++ b/handlers/nearby.py
+@@ -39,7 +39,9 @@ from telegram import KeyboardButton, ReplyKeyboardMarkup, Update
+ from telegram.ext import ContextTypes
+ 
+ import redis_client as rc
+-from db import User, async_session, get_or_create_user, make_point
++from sqlalchemy import or_
++
++from db import MIN_AGE, User, async_session, get_or_create_user, make_point
+ from keyboards import main_reply_keyboard, nearby_keyboard
+ 
+ _FA_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
+@@ -174,6 +176,7 @@ async def show_nearby_users(
+             .where(
+                 User.id != me.id,
+                 User.is_banned.is_(False),
++                or_(User.age.is_(None), User.age >= MIN_AGE),
+                 User.location.isnot(None),
+                 User.location_updated_at >= cutoff,
+                 ST_DWithin(User.location, me.location, radius_km * 1000),
+diff --git a/handlers/profile.py b/handlers/profile.py
+index b02a168..12da2ce 100644
+--- a/handlers/profile.py
++++ b/handlers/profile.py
+@@ -28,7 +28,7 @@ from datetime import datetime
+ from telegram import Update
+ from telegram.ext import ContextTypes
+ 
+-from db import Gender, async_session, clear_photo_file_id, get_or_create_user, grant_referral_bonus
++from db import MIN_AGE, Gender, async_session, clear_photo_if_invalid, get_or_create_user, grant_referral_bonus
+ from keyboards import cancel_keyboard, city_keyboard, gender_selection_keyboard, profile_inline_keyboard, province_keyboard
+ from moderation import check_image_safety
+ 
+@@ -96,10 +96,10 @@ async def show_profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
+                 chat_id, photo_file_id, caption=text, reply_markup=profile_inline_keyboard()
+             )
+             return
+-        except Exception:
+-            # file_id دیگه معتبر نیست، از DB پاکش می‌کنیم و به کاربر خبر می‌دیم
+-            await clear_photo_file_id(telegram_user.id)
+-            text += "\n\n⚠️ عکس پروفایلت نامعتبر شده. از «🖼 عکس پروفایل» دوباره آپلود کن."
++        except Exception as e:
++            # فقط اگه file_id واقعاً نامعتبر باشه پاک می‌شه؛ خطای موقت نه
++            if await clear_photo_if_invalid(telegram_user.id, e):
++                text += "\n\n⚠️ عکس پروفایلت نامعتبر شده. از «🖼 عکس پروفایل» دوباره آپلود کن."
+ 
+     if update.callback_query:
+         await update.callback_query.edit_message_text(text, reply_markup=profile_inline_keyboard())
+@@ -180,12 +180,10 @@ async def gender_callback_router(update: Update, context: ContextTypes.DEFAULT_T
+             await query.message.reply_photo(
+                 photo_file_id, caption=caption, reply_markup=profile_inline_keyboard()
+             )
+-        except Exception:
+-            await clear_photo_file_id(telegram_user.id)
+-            await query.message.reply_text(
+-                caption + "\n\n⚠️ عکس پروفایلت نامعتبر شده. از «🖼 عکس پروفایل» دوباره آپلود کن.",
+-                reply_markup=profile_inline_keyboard(),
+-            )
++        except Exception as e:
++            if await clear_photo_if_invalid(telegram_user.id, e):
++                caption += "\n\n⚠️ عکس پروفایلت نامعتبر شده. از «🖼 عکس پروفایل» دوباره آپلود کن."
++            await query.message.reply_text(caption, reply_markup=profile_inline_keyboard())
+     else:
+         await query.message.reply_text(caption, reply_markup=profile_inline_keyboard())
+ 
+@@ -206,9 +204,9 @@ async def _send_profile_updated(
+         try:
+             await msg.reply_photo(photo_file_id, caption=caption, reply_markup=profile_inline_keyboard())
+             return
+-        except Exception:
+-            await clear_photo_file_id(user_id)
+-            caption += "\n\n⚠️ عکس پروفایلت نامعتبر شده. از «🖼 عکس پروفایل» دوباره آپلود کن."
++        except Exception as e:
++            if await clear_photo_if_invalid(user_id, e):
++                caption += "\n\n⚠️ عکس پروفایلت نامعتبر شده. از «🖼 عکس پروفایل» دوباره آپلود کن."
+     await msg.reply_text(caption, reply_markup=profile_inline_keyboard())
+ 
+ 
+@@ -252,8 +250,8 @@ async def handle_profile_text_input(update: Update, context: ContextTypes.DEFAUL
+                 return True
+             user.bio = text
+         elif awaiting == "age":
+-            if not text.isdigit() or not (10 <= int(text) <= 99):
+-                await update.message.reply_text("لطفاً یه سن معتبر (بین ۱۰ تا ۹۹) به‌صورت عدد بفرست:")
++            if not text.isdigit() or not (MIN_AGE <= int(text) <= 99):
++                await update.message.reply_text("لطفاً یه سن معتبر (بین ۱۳ تا ۹۹) به‌صورت عدد بفرست:")
+                 return True
+             user.age = int(text)
+         elif awaiting == "city":
+@@ -410,8 +408,8 @@ async def handle_onboarding_text_input(update: Update, context: ContextTypes.DEF
+         return True
+ 
+     if step == "age":
+-        if not text.isdigit() or not (10 <= int(text) <= 99):
+-            await update.message.reply_text("لطفاً یه سن معتبر (بین ۱۰ تا ۹۹) به‌صورت عدد بفرست:")
++        if not text.isdigit() or not (MIN_AGE <= int(text) <= 99):
++            await update.message.reply_text("لطفاً یه سن معتبر (بین ۱۳ تا ۹۹) به‌صورت عدد بفرست:")
+             return True
+         async with async_session() as session:
+             user = await get_or_create_user(session, telegram_user.id)
+diff --git a/handlers/public_profile.py b/handlers/public_profile.py
+index 1d840d6..e39d3f7 100644
+--- a/handlers/public_profile.py
++++ b/handlers/public_profile.py
+@@ -146,9 +146,9 @@ async def show_public_profile_by_code(update: Update, context: ContextTypes.DEFA
+                 update.effective_chat.id, target.photo_file_id, caption=text,
+                 reply_markup=keyboard, parse_mode="HTML",
+             )
+-        except TelegramError:
+-            from db import clear_photo_file_id
+-            await clear_photo_file_id(target.id)
++        except TelegramError as e:
++            from db import clear_photo_if_invalid
++            await clear_photo_if_invalid(target.id, e)
+             await update.message.reply_text(text, reply_markup=keyboard, parse_mode="HTML")
+     else:
+         await update.message.reply_text(text, reply_markup=keyboard, parse_mode="HTML")
+@@ -327,9 +327,9 @@ async def handle_view_chat_request(update: Update, context: ContextTypes.DEFAULT
+                 chat_id, requester.photo_file_id, caption=text,
+                 reply_markup=keyboard, parse_mode="HTML",
+             )
+-        except TelegramError:
+-            from db import clear_photo_file_id
+-            await clear_photo_file_id(requester.id)
++        except TelegramError as e:
++            from db import clear_photo_if_invalid
++            await clear_photo_if_invalid(requester.id, e)
+             await context.bot.send_message(chat_id, text, reply_markup=keyboard, parse_mode="HTML")
+     else:
+         await context.bot.send_message(chat_id, text, reply_markup=keyboard, parse_mode="HTML")
+diff --git a/handlers/search.py b/handlers/search.py
+index 9768a5e..7ddfab4 100644
+--- a/handlers/search.py
++++ b/handlers/search.py
+@@ -39,7 +39,9 @@ from telegram import Update
+ from telegram.ext import ContextTypes
+ 
+ import redis_client as rc
+-from db import Gender, User, async_session, deduct_coins, get_block_related_ids, get_or_create_user, refund_coins
++from sqlalchemy import or_
++
++from db import MIN_AGE, Gender, User, async_session, deduct_coins, get_block_related_ids, get_or_create_user, refund_coins
+ from handlers.chat import check_room_conflict, try_match
+ from keyboards import search_city_keyboard, search_distance_keyboard, search_province_keyboard, search_users_keyboard
+ 
+@@ -216,8 +218,8 @@ async def handle_search_age_input(update: Update, context: ContextTypes.DEFAULT_
+         return True
+ 
+     min_age, max_age = int(parts[0]), int(parts[1])
+-    if min_age > max_age or min_age < 10 or max_age > 99:
+-        await update.message.reply_text("بازه‌ی نامعتبره. یه بازه‌ی منطقی بین ۱۰ تا ۹۹ بفرست:")
++    if min_age > max_age or min_age < MIN_AGE or max_age > 99:
++        await update.message.reply_text("بازه‌ی نامعتبره. یه بازه‌ی منطقی بین ۱۳ تا ۹۹ بفرست:")
+         return True
+ 
+     filters_ = context.user_data.setdefault(FILTERS_KEY, {})
+@@ -306,7 +308,7 @@ async def run_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
+             else:
+                 stmt = select(User).where(User.id.in_(candidate_ids))
+ 
+-            stmt = stmt.where(User.is_banned.is_(False))
++            stmt = stmt.where(User.is_banned.is_(False), or_(User.age.is_(None), User.age >= MIN_AGE))
+             if filters_.get("gender"):
+                 stmt = stmt.where(User.gender == Gender(filters_["gender"]))
+             if filters_.get("min_age") and filters_.get("max_age"):
+@@ -349,7 +351,6 @@ async def run_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
+ 
+         await _unpin_queue_message(matched_id, context)
+         metrics.chats_started.inc()
+-        metrics.active_chats.inc()
+         await query.edit_message_text("✅ یک کاربر منطبق با فیلترهات پیدا شد! گفتگو شروع شد.")
+         from db import ChatSession, increment_total_chats
+         from keyboards import in_chat_reply_keyboard
+diff --git a/main.py b/main.py
+index f9e9ece..d2473e7 100644
+--- a/main.py
++++ b/main.py
+@@ -53,7 +53,18 @@ import redis_client as rc
+ import metrics
+ import spam_guard
+ from update_processor import PerUserUpdateProcessor
+-from db import init_db, get_or_create_user, async_session, is_sender_blocked, is_user_banned, refund_coins
++from ban_enforcement import enforce_min_age
++from db import (
++    MIN_AGE,
++    async_session,
++    get_or_create_user,
++    init_db,
++    is_sender_blocked,
++    is_user_banned,
++    is_user_underage,
++    list_underage_user_ids,
++    refund_coins,
++)
+ from handlers import pending
+ from handlers import anon_note, chat, chatroom, coins, menu, nearby, profile, public_profile, report, search, settings
+ 
+@@ -221,19 +232,23 @@ async def reject_banned_users(update: Update, context: ContextTypes.DEFAULT_TYPE
+     user = update.effective_user
+     if user is None:
+         return
+-    if not await is_user_banned(user.id):
++    if await is_user_banned(user.id):
++        alert = "🚫 حساب شما مسدود شده است."
++        notice = "🚫 حسابِ شما به‌دلیلِ نقضِ قوانین مسدود شده و امکانِ استفاده از ربات رو ندارید."
++    elif await is_user_underage(user.id):
++        await enforce_min_age(context.bot, user.id)
++        alert = notice = f"حداقل سن برای استفاده از بلو چت {MIN_AGE} ساله، برای همین فعلاً نمی‌تونی از ربات استفاده کنی."
++    else:
+         return
+ 
+     if update.callback_query is not None:
+         try:
+-            await update.callback_query.answer("🚫 حساب شما مسدود شده است.", show_alert=True)
++            await update.callback_query.answer(alert, show_alert=True)
+         except TelegramError:
+             pass
+     elif update.effective_message is not None and await rc.should_send_ban_notice(user.id):
+         try:
+-            await update.effective_message.reply_text(
+-                "🚫 حسابِ شما به‌دلیلِ نقضِ قوانین مسدود شده و امکانِ استفاده از ربات رو ندارید."
+-            )
++            await update.effective_message.reply_text(notice)
+         except TelegramError:
+             pass
+ 
+@@ -619,6 +634,13 @@ async def _update_metrics_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+     except Exception:
+         pass
+ 
++    # از روی Redis، نه inc/dec: چت‌ها از چند مسیر (و از پروسه‌ی worker) باز
++    # و بسته می‌شن و با ری‌استارت هم باقی می‌مونن.
++    try:
++        metrics.active_chats.set(await rc.count_active_chats())
++    except Exception:
++        pass
++
+ 
+ async def _expired_queue_sweep_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+     """صفِ Redis با ری‌استارت پاک نمی‌شه ولی تایمرها چرا؛ این job ورودی‌های
+@@ -626,6 +648,16 @@ async def _expired_queue_sweep_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+     await chat.sweep_expired_queue(context)
+ 
+ 
++async def _min_age_sweep_job(context: ContextTypes.DEFAULT_TYPE) -> None:
++    """کاربرهای زیرِ حداقلِ سن که از قبل توی چت یا اتاق‌ان ممکنه هیچ‌وقت
++    پیامی ندن که به گیت برسن، ولی پیامِ بقیه بهشون می‌رسه."""
++    for user_id in await list_underage_user_ids():
++        try:
++            await enforce_min_age(context.bot, user_id)
++        except Exception:
++            logger.exception("اعمالِ حداقلِ سن برای user_id=%s شکست خورد.", user_id)
++
++
+ async def _room_join_sweep_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+     """سیفتی‌نتِ صفِ عضویتِ اتاق: هر ۱ دقیقه دوباره تلاش می‌کنه صفِ
+     انتظار رو با اتاق‌های بازِ دارایِ ظرفیتِ خالی پر کنه، برای مواردی
+@@ -718,6 +750,7 @@ def main() -> None:
+     # هندلرهای گروهِ ۰).
+     app.add_handler(MessageHandler(filters.ALL, reject_banned_users), group=-1)
+     app.add_handler(CallbackQueryHandler(reject_banned_users), group=-1)
++    app.add_handler(MessageReactionHandler(reject_banned_users), group=-1)
+ 
+     app.add_handler(CommandHandler("start", start_command))
+     app.add_handler(CommandHandler("stop", chat.stop_chat))
+@@ -754,6 +787,7 @@ def main() -> None:
+     app.job_queue.run_repeating(_purge_old_messages_job, interval=60 * 60 * 24, first=60 * 5)
+     app.job_queue.run_repeating(_expired_queue_sweep_job, interval=30, first=5)
+     app.job_queue.run_repeating(_room_join_sweep_job, interval=60, first=40)
++    app.job_queue.run_repeating(_min_age_sweep_job, interval=60, first=15)
+     app.job_queue.run_repeating(_active_room_mirror_sync_job, interval=60 * 2, first=50)
+     app.job_queue.run_repeating(_expire_chat_requests_job, interval=30, first=30)
+ 
+diff --git a/redis_client.py b/redis_client.py
+index c32ba29..ed83964 100644
+--- a/redis_client.py
++++ b/redis_client.py
+@@ -25,6 +25,7 @@ state لحظه‌ایِ گفتگو رو نگه می‌داره.
+ 
+ import json
+ import os
++import time
+ from typing import NamedTuple, Optional
+ 
+ import redis.asyncio as redis
+@@ -497,6 +498,14 @@ async def unpair(user_id: int) -> None:
+     await _run_end_chat(user_id, "unpair")
+ 
+ 
++async def count_active_chats() -> int:
++    """تعدادِ جفت‌های فعال، از روی خودِ کلیدهای partner (هر جفت دو کلید).
++    SCAN ممکنه یه کلید رو دوبار برگردونه، برای همین set."""
++    pattern = KEY_PARTNER.format(user_id="*")
++    keys = {key async for key in r.scan_iter(match=pattern, count=1000)}
++    return len(keys) // 2
++
++
+ async def get_chat_start(user_id: int) -> Optional[float]:
+     val = await r.get(KEY_CHAT_START.format(user_id=user_id))
+     return float(val) if val else None
+@@ -1179,6 +1188,8 @@ KEY_AI_JOBS = "bluechat:ai_jobs"
+ KEY_AI_PROCESSING = "bluechat:ai_jobs:processing"
+ # جابی که بعد از همه‌ی تلاش‌ها ناموفق مونده (برای بررسیِ دستی)
+ KEY_AI_DEAD = "bluechat:ai_jobs:dead"
++# جابی که AI فعلاً جوابش رو نداده؛ ZSET با score = زمانِ تلاشِ بعدی
++KEY_AI_DELAYED = "bluechat:ai_jobs:delayed"
+ 
+ 
+ async def push_ai_job(job: dict) -> None:
+@@ -1218,6 +1229,28 @@ async def bury_ai_job(raw: str) -> None:
+         await pipe.execute()
+ 
+ 
++async def defer_ai_job(raw: str, job: dict, delay: int) -> None:
++    async with r.pipeline(transaction=True) as pipe:
++        pipe.lrem(KEY_AI_PROCESSING, 1, raw)
++        pipe.zadd(KEY_AI_DELAYED, {json.dumps(job, ensure_ascii=False): time.time() + delay})
++        await pipe.execute()
++
++
++_PROMOTE_AI_JOBS_LUA = """
++local due = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, 100)
++for _, raw in ipairs(due) do
++    redis.call('ZREM', KEYS[1], raw)
++    redis.call('LPUSH', KEYS[2], raw)
++end
++return #due
++"""
++
++
++async def promote_due_ai_jobs() -> int:
++    """جاب‌های به‌تعویق‌افتاده‌ای که وقتشون رسیده رو atomic به صف برمی‌گردونه."""
++    return await r.eval(_PROMOTE_AI_JOBS_LUA, 2, KEY_AI_DELAYED, KEY_AI_JOBS, time.time())
++
++
+ async def recover_ai_jobs() -> int:
+     """جاب‌های نیمه‌کاره رو به سرِ صف برمی‌گردونه (قدیمی‌ترین اول). فقط
+     موقعِ استارتِ worker صدا زده می‌شه و فرضش اینه که یه worker داریم."""
+diff --git a/tests/test_ai_job_queue.py b/tests/test_ai_job_queue.py
+index b997bf3..8470cc8 100644
+--- a/tests/test_ai_job_queue.py
++++ b/tests/test_ai_job_queue.py
+@@ -1,5 +1,6 @@
+ """تست‌های صفِ مطمئنِ جاب‌های AI و ثبتِ یک‌باره‌ی رأی."""
+ 
++import time
+ from unittest.mock import AsyncMock, MagicMock, patch
+ 
+ from sqlalchemy import delete, select
+@@ -46,7 +47,19 @@ async def test_failed_job_is_retried_then_buried():
+             assert await _lengths() == (1, 0, 0)
+             raw = await rc.reserve_ai_job(timeout=1)
+             assert f'"attempts": {attempt}' in raw
+-        await worker._run_job(MagicMock(), raw)
++        for later, delay in enumerate(worker.LATER_DELAYS, start=1):
++            await worker._run_job(MagicMock(), raw)
++            assert await _lengths() == (0, 0, 0)
++            ((deferred, due),) = await rc.r.zrange(rc.KEY_AI_DELAYED, 0, -1, withscores=True)
++            assert f'"later": {later}' in deferred
++            assert abs(due - time.time() - delay) < 5
++            assert await rc.promote_due_ai_jobs() == 0
++            await rc.r.zadd(rc.KEY_AI_DELAYED, {deferred: 0})
++            assert await rc.promote_due_ai_jobs() == 1
++            raw = await rc.reserve_ai_job(timeout=1)
++        with patch("worker.notify_gave_up", new=AsyncMock()) as gave_up:
++            await worker._run_job(MagicMock(), raw)
++        gave_up.assert_awaited_once()
+     assert await _lengths() == (0, 0, 1)
+ 
+ 
+diff --git a/tests/test_reported_fixes.py b/tests/test_reported_fixes.py
+new file mode 100644
+index 0000000..ecf3bba
+--- /dev/null
++++ b/tests/test_reported_fixes.py
+@@ -0,0 +1,303 @@
++"""تست‌های رگرسیون: ویرایش در اتاقِ بسته، شمارشِ چت‌های فعال، عکسِ پروفایل،
++بررسیِ دوباره‌ی گزارش‌ها و حداقلِ سن."""
++
++from datetime import datetime, timedelta
++from pathlib import Path
++from unittest.mock import AsyncMock, MagicMock, patch
++
++import pytest
++from sqlalchemy import delete, select
++from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
++from telegram.ext import ApplicationHandlerStop
++
++import ban_enforcement
++import db
++import main
++import metrics
++import redis_client as rc
++import worker
++from handlers import profile, search
++from handlers.chatroom import relay as room_relay
++
++
++# --- ویرایش در اتاق ---
++
++
++async def _room_with_sent_message(make_user, status, sender_is_owner=False, member=True):
++    owner, other = await make_user(), await make_user()
++    sender = owner if sender_is_owner else other
++    async with db.async_session() as session:
++        room = db.ChatRoom(owner_id=owner.id, gender_pref=db.RoomGenderPref.any, status=status)
++        session.add(room)
++        await session.flush()
++        for u in (owner, other):
++            if u.id != sender.id or member:
++                session.add(db.ChatRoomMember(room_id=room.id, user_id=u.id))
++        await session.commit()
++    recipient = other if sender_is_owner else owner
++    await rc.set_active_room(sender.id, room.id)
++    await rc.set_room_msg_origin(room.id, sender.id, 10, sender.id, 10)
++    await rc.set_room_msg_recipient_ids(room.id, sender.id, 10, recipient.id, [20])
++    update = MagicMock()
++    update.edited_message.text = "new text"
++    update.edited_message.message_id = 10
++    update.edited_message.from_user.id = sender.id
++    context = MagicMock()
++    context.bot.edit_message_text = AsyncMock()
++    await room_relay.relay_room_edit(update, context)
++    return context.bot.edit_message_text
++
++
++@pytest.mark.parametrize("sender_is_owner", [False, True])
++async def test_edit_is_not_relayed_in_closed_room(make_user, sender_is_owner):
++    edit = await _room_with_sent_message(make_user, db.RoomStatus.closed, sender_is_owner)
++    edit.assert_not_awaited()
++
++
++async def test_edit_is_not_relayed_for_non_member(make_user):
++    edit = await _room_with_sent_message(make_user, db.RoomStatus.open, member=False)
++    edit.assert_not_awaited()
++
++
++async def test_edit_is_relayed_in_open_room(make_user):
++    edit = await _room_with_sent_message(make_user, db.RoomStatus.open)
++    edit.assert_awaited_once()
++
++
++# --- compose ---
++
++
++def test_compose_passes_env_to_containers():
++    text = (Path(__file__).parent.parent / "docker-compose.yml").read_text()
++    bot, worker_block = text.split("\n  worker:")
++    worker_block = worker_block.split("\n  prometheus:")[0]
++    assert "GEMINI_MODEL:" in bot and "GEMINI_MODEL:" in worker_block
++    for name in ("MSG_LIMIT", "MSG_WINDOW", "FLOOD_LIMIT", "FLOOD_WINDOW", "CMD_LIMIT", "CMD_WINDOW", "BLOCK_DURATION"):
++        assert f"SPAM_{name}: ${{SPAM_{name}:-" in bot
++
++
++# --- active_chats ---
++
++
++async def test_active_chats_follows_redis():
++    metrics.active_chats.set(-7)
++    assert await rc.set_partner(101, 102)
++    assert await rc.set_partner(103, 104)
++    await main._update_metrics_job(MagicMock())
++    assert metrics.active_chats._value.get() == 2
++    await rc.end_chat(101)
++    await rc.end_chat(103)
++    await rc.end_chat(103)
++    await main._update_metrics_job(MagicMock())
++    assert metrics.active_chats._value.get() == 0
++
++
++# --- عکسِ پروفایل ---
++
++
++async def _with_photo(make_user):
++    user = await make_user()
++    async with db.async_session() as session:
++        (await session.get(db.User, user.id)).photo_file_id = "abc"
++        await session.commit()
++    return user
++
++
++async def _photo(user_id):
++    async with db.async_session() as session:
++        return (await session.get(db.User, user_id)).photo_file_id
++
++
++@pytest.mark.parametrize("error", [
++    TimedOut(), NetworkError("Bad Gateway"), RetryAfter(3),
++    BadRequest("Chat not found"), BadRequest("Message caption is too long"),
++])
++async def test_photo_survives_unrelated_errors(make_user, error):
++    user = await _with_photo(make_user)
++    update = MagicMock()
++    update.effective_user.id = user.id
++    update.effective_message.reply_photo = AsyncMock(side_effect=error)
++    update.effective_message.reply_text = AsyncMock()
++    await profile._send_profile_updated(update, MagicMock(), "text", "abc")
++    assert await _photo(user.id) == "abc"
++    assert "نامعتبر" not in update.effective_message.reply_text.await_args.args[0]
++
++
++@pytest.mark.parametrize("message", [
++    "Wrong file identifier/HTTP URL specified",
++    "Wrong remote file identifier specified: wrong padding",
++    "Invalid file_id",
++])
++async def test_photo_is_cleared_when_file_id_is_invalid(make_user, message):
++    user = await _with_photo(make_user)
++    assert await db.clear_photo_if_invalid(user.id, BadRequest(message))
++    assert await _photo(user.id) is None
++
++
++# --- گزارش‌ها ---
++
++JOB = {"type": "chat_report", "report_id": 1, "session_id": 1, "reporter_id": 1, "reported_id": 2, "reason": "abuse"}
++
++
++@pytest.mark.parametrize("later,notified", [(0, True), (1, False), (5, False)])
++async def test_pending_notice_is_sent_only_once(later, notified):
++    await rc.push_ai_job({**JOB, "attempts": worker.MAX_ATTEMPTS - 1, "later": later})
++    raw = await rc.reserve_ai_job(timeout=1)
++    with patch("worker.judge_report", new=AsyncMock(return_value={"verdict": "pending"})), \
++         patch("worker.notify_chat_verdict", new=AsyncMock()) as notify, \
++         patch("worker.notify_gave_up", new=AsyncMock()):
++        await worker._run_job(MagicMock(), raw)
++    assert notify.await_count == int(notified)
++
++
++async def test_deferred_report_is_judged_when_ai_recovers():
++    await rc.push_ai_job({**JOB, "attempts": worker.MAX_ATTEMPTS - 1, "later": 1})
++    raw = await rc.reserve_ai_job(timeout=1)
++    with patch("worker.judge_report", new=AsyncMock(return_value={"verdict": "no_history"})), \
++         patch("worker.notify_chat_verdict", new=AsyncMock()) as notify:
++        await worker._run_job(MagicMock(), raw)
++    notify.assert_awaited_once()
++    for key in (rc.KEY_AI_JOBS, rc.KEY_AI_PROCESSING, rc.KEY_AI_DEAD):
++        assert await rc.r.llen(key) == 0
++    assert await rc.r.zcard(rc.KEY_AI_DELAYED) == 0
++
++
++@pytest.mark.parametrize("verdict,report_age_hours,kept", [
++    (None, 0, False), ("pending", 30, True), ("pending", 50, False), ("guilty", 30, False),
++])
++async def test_purge_keeps_history_of_recent_pending_reports(verdict, report_age_hours, kept):
++    async with db.async_session() as session:
++        chat = db.ChatSession(user_a_id=1, user_b_id=2)
++        session.add(chat)
++        await session.flush()
++        sid = chat.id
++        session.add(db.ChatMessage(session_id=sid, sender_id=1, content="x",
++                                   created_at=datetime.utcnow() - timedelta(hours=60)))
++        if verdict:
++            session.add(db.Report(session_id=sid, reporter_id=1, reported_id=2, reason=db.ReportReason.abuse,
++                                  verdict=db.ReportVerdict(verdict),
++                                  created_at=datetime.utcnow() - timedelta(hours=report_age_hours)))
++        await session.commit()
++    try:
++        await db.purge_old_chat_messages(24)
++        async with db.async_session() as session:
++            found = (await session.execute(select(db.ChatMessage.id).where(db.ChatMessage.session_id == sid))).first()
++        assert (found is not None) is kept
++    finally:
++        async with db.async_session() as session:
++            for model in (db.ChatMessage, db.Report):
++                await session.execute(delete(model).where(model.session_id == sid))
++            await session.execute(delete(db.ChatSession).where(db.ChatSession.id == sid))
++            await session.commit()
++
++
++# --- حداقلِ سن ---
++
++
++async def _aged(make_user, age):
++    user = await make_user()
++    async with db.async_session() as session:
++        (await session.get(db.User, user.id)).age = age
++        await session.commit()
++    return user
++
++
++@pytest.mark.parametrize("flow", ["onboarding", "edit"])
++@pytest.mark.parametrize("text,accepted", [("10", False), ("12", False), ("13", True), ("۱۲", False)])
++async def test_age_input(make_user, flow, text, accepted):
++    user = await make_user()
++    update = MagicMock()
++    update.effective_user.id = user.id
++    update.message.text = text
++    update.message.reply_text = AsyncMock()
++    update.effective_message.reply_text = AsyncMock()
++    context = MagicMock()
++    if flow == "onboarding":
++        context.user_data = {profile.AWAITING_ONBOARDING_KEY: "age"}
++        await profile.handle_onboarding_text_input(update, context)
++    else:
++        context.user_data = {profile.AWAITING_FIELD_KEY: "age"}
++        await profile.handle_profile_text_input(update, context)
++    async with db.async_session() as session:
++        assert (await session.get(db.User, user.id)).age == (13 if accepted else None)
++
++
++@pytest.mark.parametrize("text,accepted", [("10-20", False), ("12-20", False), ("13-20", True)])
++async def test_search_age_filter(text, accepted):
++    update = MagicMock()
++    update.message.text = text
++    update.message.reply_text = AsyncMock()
++    context = MagicMock()
++    context.user_data = {"awaiting_search_age": True}
++    with patch("handlers.search.show_search_menu", new=AsyncMock()):
++        await search.handle_search_age_input(update, context)
++    assert ("min_age" in context.user_data.get(search.FILTERS_KEY, {})) is accepted
++
++
++@pytest.mark.parametrize("age,blocked", [(None, False), (10, True), (12, True), (13, False)])
++async def test_gate_for_existing_users(make_user, age, blocked):
++    user = await _aged(make_user, age)
++    update = MagicMock()
++    update.effective_user.id = user.id
++    update.callback_query = None
++    update.effective_message.reply_text = AsyncMock()
++    context = MagicMock()
++    context.bot.send_message = AsyncMock()
++    if blocked:
++        with pytest.raises(ApplicationHandlerStop):
++            await main.reject_banned_users(update, context)
++        update.effective_message.reply_text.assert_awaited_once()
++    else:
++        await main.reject_banned_users(update, context)
++
++
++async def test_sweep_ends_existing_underage_chat(make_user):
++    child, adult = await _aged(make_user, 11), await _aged(make_user, 25)
++    assert await rc.set_partner(child.id, adult.id)
++    context = MagicMock()
++    context.bot.send_message = AsyncMock()
++    await main._min_age_sweep_job(context)
++    assert await rc.get_partner(child.id) is None
++    assert await rc.get_partner(adult.id) is None
++    context.bot.send_message.assert_awaited_once()
++    assert context.bot.send_message.await_args.args[0] == adult.id
++
++
++@pytest.mark.parametrize("child_is_owner", [False, True])
++async def test_sweep_handles_rooms_once(make_user, child_is_owner):
++    child, adult = await _aged(make_user, 11), await _aged(make_user, 25)
++    owner = child if child_is_owner else adult
++    async with db.async_session() as session:
++        room = db.ChatRoom(owner_id=owner.id, gender_pref=db.RoomGenderPref.any)
++        session.add(room)
++        await session.flush()
++        for u in (child, adult):
++            session.add(db.ChatRoomMember(room_id=room.id, user_id=u.id))
++            (await session.get(db.User, u.id)).active_room_id = room.id
++        await session.commit()
++        room_id = room.id
++    bot = MagicMock()
++    bot.send_message = AsyncMock()
++    await ban_enforcement.enforce_min_age(bot, child.id)
++    await ban_enforcement.enforce_min_age(bot, child.id)
++    assert bot.send_message.await_count == 1
++    assert (await db.get_chat_room(room_id)).status == db.RoomStatus.closed
++
++
++@pytest.mark.parametrize("banned,underage", [(False, True)])
++async def test_matching_skips_underage_partner(make_user, banned, underage):
++    from handlers.chat import matching
++
++    child, adult = await _aged(make_user, 11), await _aged(make_user, 25)
++    async with db.async_session() as session:
++        (await session.get(db.User, child.id)).gender = db.Gender.female
++        (await session.get(db.User, adult.id)).gender = db.Gender.male
++        await session.commit()
++    await rc.atomic_match_or_enqueue(child.id, None, set())
++    context = MagicMock()
++    context.bot.send_message = AsyncMock(return_value=MagicMock(message_id=1))
++    context.bot.pin_chat_message = AsyncMock()
++    with patch.object(rc, "atomic_match_or_enqueue",
++                      new=AsyncMock(side_effect=[(True, child.id), (True, None)])) as match:
++        assert await matching.try_match(adult.id, context, None) is False
++    assert match.await_count == 2
+diff --git a/verdict_notify.py b/verdict_notify.py
+index aa19c97..aa71b80 100644
+--- a/verdict_notify.py
++++ b/verdict_notify.py
+@@ -29,6 +29,16 @@ async def _notify_already_processed(bot: Bot, reporter_id: int) -> None:
+         pass
+ 
+ 
++async def notify_gave_up(bot: Bot, reporter_id: int) -> None:
++    try:
++        await bot.send_message(
++            reporter_id,
++            "⚠️ با چند بار تلاش هم بررسیِ خودکارِ گزارشت انجام نشد و بابتش اقدامی صورت نگرفت.",
++        )
++    except TelegramError:
++        pass
++
++
+ async def notify_chat_verdict(bot: Bot, reporter_id: int, reported_id: int, result: dict) -> None:
+     verdict = result.get("verdict")
+ 
+diff --git a/worker.py b/worker.py
+index 91e497c..d2f5b2d 100644
+--- a/worker.py
++++ b/worker.py
+@@ -31,7 +31,7 @@ from ban_enforcement import enforce_ban
+ from db import is_user_banned
+ from judge import judge_report
+ from profile_judge import judge_profile_report
+-from verdict_notify import notify_chat_verdict, notify_profile_verdict
++from verdict_notify import notify_chat_verdict, notify_gave_up, notify_profile_verdict
+ 
+ BOT_TOKEN = os.environ["BOT_TOKEN"]
+ 
+@@ -44,6 +44,9 @@ logger = logging.getLogger("bluechat.worker")
+ MAX_ATTEMPTS = 3
+ # کوتاه نگه داشته شده چون تاریخچه‌ی گفتگو ۲ دقیقه بعد از پایانِ چت پاک می‌شه
+ RETRY_DELAYS = (10, 30)
++# بعد از تلاش‌های بالا، اگه AI هنوز جواب نداده بود: ۱۰ دقیقه، ۱ ساعت،
++# ۳ ساعت، ۶ ساعت و ۱۲ ساعت بعد دوباره (جمعاً حدودِ ۲۲ ساعت)
++LATER_DELAYS = (600, 3600, 3 * 3600, 6 * 3600, 12 * 3600)
+ JOB_TYPES = ("chat_report", "profile_report")
+ 
+ 
+@@ -55,9 +58,12 @@ async def _enforce_existing_bans(bot: Bot, *user_ids: int) -> None:
+             await enforce_ban(bot, user_id)
+ 
+ 
+-async def _process_job(bot: Bot, job: dict, final_attempt: bool = True) -> bool:
++async def _process_job(
++    bot: Bot, job: dict, final_attempt: bool = True, notify_pending: bool = True
++) -> bool:
+     """True یعنی جاب تموم شده؛ False یعنی قضاوت انجام نشده و باید دوباره
+-    تلاش بشه. پیامِ خطا فقط توی تلاشِ آخر برای کاربر فرستاده می‌شه."""
++    تلاش بشه. پیامِ خطا فقط توی تلاشِ آخر و فقط اگه notify_pending باشه
++    برای کاربر فرستاده می‌شه."""
+     job_type = job.get("type")
+ 
+     if job_type == "chat_report":
+@@ -73,7 +79,7 @@ async def _process_job(bot: Bot, job: dict, final_attempt: bool = True) -> bool:
+         except Exception:
+             logger.exception("خطا در judge_report report_id=%s", job.get("report_id"))
+             result = {"verdict": "pending"}
+-        if result.get("verdict") == "pending" and not final_attempt:
++        if result.get("verdict") == "pending" and not (final_attempt and notify_pending):
+             return False
+         metrics.ai_jobs_done.labels(type="chat_report").inc()
+         await notify_chat_verdict(bot, job["reporter_id"], job["reported_id"], result)
+@@ -103,7 +109,7 @@ async def _process_job(bot: Bot, job: dict, final_attempt: bool = True) -> bool:
+         except Exception:
+             logger.exception("خطا در judge_profile_report id=%s", job.get("profile_report_id"))
+             result = {"verdict": "pending"}
+-        if result.get("verdict") == "pending" and not final_attempt:
++        if result.get("verdict") == "pending" and not (final_attempt and notify_pending):
+             return False
+         metrics.ai_jobs_done.labels(type="profile_report").inc()
+         await notify_profile_verdict(bot, job["reporter_id"], job["reported_id"], result)
+@@ -136,16 +142,25 @@ async def _run_job(bot: Bot, raw: str) -> None:
+ 
+     attempts = job.get("attempts", 0) + 1
+     final_attempt = attempts >= MAX_ATTEMPTS
++    later = job.get("later", 0)
+     try:
+-        done = await _process_job(bot, job, final_attempt=final_attempt)
++        # کاربر فقط یه بار خبردار می‌شه که بررسی عقب افتاده، نه بعد از هر دور
++        done = await _process_job(bot, job, final_attempt=final_attempt, notify_pending=later == 0)
+     except Exception:
+         logger.exception("خطا در پردازشِ جاب type=%s تلاشِ %d", job_type, attempts)
+         done = False
+ 
+     if done:
+         await rc.ack_ai_job(raw)
++    elif final_attempt and later < len(LATER_DELAYS):
++        logger.warning("بررسیِ جاب type=%s به %d ثانیه بعد موکول شد", job_type, LATER_DELAYS[later])
++        # دورهای بعدی هرکدوم یه تلاش‌ان
++        await rc.defer_ai_job(
++            raw, {**job, "attempts": MAX_ATTEMPTS - 1, "later": later + 1}, LATER_DELAYS[later]
++        )
+     elif final_attempt:
+-        logger.error("جاب بعد از %d تلاش ناموفق موند: type=%s", attempts, job_type)
++        logger.error("جاب بعد از همه‌ی تلاش‌ها ناموفق موند: type=%s", job_type)
++        await notify_gave_up(bot, job["reporter_id"])
+         await rc.bury_ai_job(raw)
+     else:
+         # تا پایانِ صبر، جاب توی لیستِ «در حال پردازش» می‌مونه
+@@ -183,6 +198,7 @@ async def main() -> None:
+     tasks: set[asyncio.Task] = set()
+     while True:
+         try:
++            await rc.promote_due_ai_jobs()
+             raw = await rc.reserve_ai_job(timeout=5)
+             if raw is None:
+                 continue
