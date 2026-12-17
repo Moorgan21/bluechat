@@ -31,7 +31,6 @@ safe/unsafe و دلیل می‌خوایم. اگه ارزیابی به هر دل�
 
 import json
 import logging
-import os
 
 from google import genai
 from google.genai import types
@@ -41,7 +40,7 @@ from gemini_limiter import gemini_limiter
 logger = logging.getLogger(__name__)
 
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
-GEMINI_MODEL = "gemini-2.5-flash"
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 _client: genai.Client | None = None
 

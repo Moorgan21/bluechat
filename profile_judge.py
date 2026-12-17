@@ -31,7 +31,6 @@ dismissed یعنی گزارش الکی بوده و این‌بار گزارش‌
 
 import json
 import logging
-import os
 
 from google import genai
 from google.genai import types
@@ -47,7 +46,7 @@ from db import (
 logger = logging.getLogger(__name__)
 
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
-GEMINI_MODEL = "gemini-2.5-flash"
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 PROFILE_REPORT_REWARD_COINS = 5
 
