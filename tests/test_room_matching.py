@@ -116,7 +116,7 @@ async def test_join_chat_room_fails_when_user_already_has_active_room(make_user)
 # ---------------------------------------------------------------------
 
 async def test_find_open_room_matches_exact_gender(make_user):
-    owner = await make_user(coins=20)
+    owner = await make_user(coins=20, gender=db.Gender.female)
     room, _ = await db.create_chat_room(owner.id, db.RoomGenderPref.female, capacity=5, cost=20)
 
     assert (await db.find_open_room_for_join("female")).id == room.id
@@ -137,7 +137,7 @@ async def test_find_open_room_any_room_matches_any_search(make_user):
 
 
 async def test_find_open_room_any_search_matches_specific_room(make_user):
-    owner = await make_user(coins=20)
+    owner = await make_user(coins=20, gender=db.Gender.male)
     room, _ = await db.create_chat_room(owner.id, db.RoomGenderPref.male, capacity=5, cost=20)
 
     assert (await db.find_open_room_for_join("any")).id == room.id
@@ -235,11 +235,11 @@ async def test_room_join_timeout_noop_when_already_claimed(make_user):
 # ---------------------------------------------------------------------
 
 async def test_try_fill_room_from_queue_admits_waiting_searcher(make_user):
-    waiter = await make_user(coins=10)
+    waiter = await make_user(coins=10, gender=db.Gender.female)
     await rc.enqueue_room_join(waiter.id, "any")
     context = _make_context()
 
-    owner = await make_user(coins=20)
+    owner = await make_user(coins=20, gender=db.Gender.female)
     room, _ = await db.create_chat_room(owner.id, db.RoomGenderPref.female, capacity=5, cost=20)
 
     await matching.try_fill_room_from_queue(room.id, context)

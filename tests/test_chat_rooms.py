@@ -52,7 +52,7 @@ async def test_create_chat_room_success_deducts_coins_and_sets_active_room(make_
 
 
 async def test_create_chat_room_insufficient_coins_creates_nothing(make_user):
-    owner = await make_user(coins=5)
+    owner = await make_user(coins=5, gender=db.Gender.male)
 
     room, error = await db.create_chat_room(owner.id, db.RoomGenderPref.male, capacity=2, cost=20)
 
@@ -91,12 +91,29 @@ async def test_create_chat_room_unknown_user_returns_not_found():
 
 
 async def test_create_chat_room_clamps_capacity_to_valid_range(make_user):
-    owner = await make_user(coins=20)
+    owner = await make_user(coins=20, gender=db.Gender.female)
 
     room, error = await db.create_chat_room(owner.id, db.RoomGenderPref.female, capacity=99, cost=20)
 
     assert error is None
     assert room.capacity == 5  # کلمپ‌شده به سقفِ مجاز
+
+    await _cleanup_room(room.id)
+
+
+async def test_gendered_room_rejects_other_or_unset_gender(make_user):
+    man = await make_user(coins=20, gender=db.Gender.male)
+    room, error = await db.create_chat_room(man.id, db.RoomGenderPref.female, capacity=3, cost=20)
+    assert room is None
+    assert error == "gender_mismatch"
+
+    woman = await make_user(coins=20, gender=db.Gender.female)
+    room, _ = await db.create_chat_room(woman.id, db.RoomGenderPref.female, capacity=3, cost=20)
+    for gender in (db.Gender.male, None):
+        other = await make_user(coins=10, gender=gender)
+        joined, error = await db.join_chat_room(other.id, room.id)
+        assert joined is None
+        assert error == "gender_mismatch"
 
     await _cleanup_room(room.id)
 
@@ -120,7 +137,7 @@ def _make_update(query):
 async def test_room_creation_handler_flow_end_to_end(make_user):
     """کلِ فلوی دکمه‌ها رو شبیه‌سازی می‌کنه: منو → جنسیت → ظرفیت، و چک
     می‌کنه اتاق واقعاً با تنظیماتِ درست ساخته شده و سکه کسر شده."""
-    owner = await make_user(coins=25)
+    owner = await make_user(coins=25, gender=db.Gender.female)
     context = MagicMock()
     context.user_data = {}
     context.bot = MagicMock()

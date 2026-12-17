@@ -23,12 +23,12 @@ async def _cleanup_room(room_id: int) -> None:
 
 
 async def _make_room(make_user, member_count=1):
-    owner = await make_user(coins=20)
+    owner = await make_user(coins=20, gender=db.Gender.female)
     room, _ = await db.create_chat_room(owner.id, db.RoomGenderPref.female, capacity=4, cost=20)
     await rc.set_active_room(owner.id, room.id)
     members = [owner]
     for _ in range(member_count):
-        m = await make_user(coins=10)
+        m = await make_user(coins=10, gender=db.Gender.female)
         await db.join_chat_room(m.id, room.id)
         await rc.set_active_room(m.id, room.id)
         members.append(m)

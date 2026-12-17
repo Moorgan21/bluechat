@@ -53,11 +53,13 @@ async def make_user():
     """یه کاربرِ تستی با موجودیِ سکه‌ی دلخواه می‌سازه و بعد از تست پاکش می‌کنه."""
     created_ids = []
 
-    async def _make(coins: int = 10) -> db.User:
+    async def _make(coins: int = 10, gender: db.Gender | None = None) -> db.User:
         user_id = fresh_user_id()
         async with db.async_session() as session:
             user = await db.get_or_create_user(session, user_id, username=f"test_{user_id}")
             user.coins = coins
+            if gender is not None:
+                user.gender = gender
             await session.commit()
             await session.refresh(user)
         created_ids.append(user_id)

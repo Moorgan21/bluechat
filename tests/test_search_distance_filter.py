@@ -37,6 +37,7 @@ def _make_context():
     context.user_data = {}
     context.bot = MagicMock()
     context.bot.send_message = AsyncMock()
+    context.bot.unpin_all_chat_messages = AsyncMock()
     return context
 
 
