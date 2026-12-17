@@ -540,13 +540,25 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await update.callback_query.answer()
         context.user_data.pop("awaiting_note_target", None)
         context.user_data.pop("awaiting_direct_msg_target", None)
-        from handlers.profile import AWAITING_FIELD_KEY
+        from handlers.profile import AWAITING_FIELD_KEY, AWAITING_ONBOARDING_KEY
         context.user_data.pop(AWAITING_FIELD_KEY, None)
+        # انصراف وسطِ ثبت‌نام (مثلاً مرحله‌ی استان): بدونِ پاک‌کردنِ این
+        # state، handle_onboarding_text_input همه‌ی متن‌ها (از جمله دکمه‌های
+        # منو) رو می‌بلعید. start_onboarding کیبوردِ منو رو هم برداشته بود.
+        was_onboarding = context.user_data.pop(AWAITING_ONBOARDING_KEY, None)
+        context.user_data.pop("city_province", None)
         try:
             await update.callback_query.delete_message()
         except Exception:
             pass
-        await update.callback_query.message.reply_text("❌ لغو شد.")
+        if was_onboarding:
+            from keyboards import main_reply_keyboard
+            await update.callback_query.message.reply_text(
+                "❌ ساختنِ پروفایل لغو شد. هر وقت خواستی دوباره از «💬 وصل کن به یه ناشناس!» شروع کن.",
+                reply_markup=main_reply_keyboard(),
+            )
+        else:
+            await update.callback_query.message.reply_text("❌ لغو شد.")
     elif data == "menu:main":
         await menu.back_to_main_menu(update, context)
     elif data == "menu:profile":

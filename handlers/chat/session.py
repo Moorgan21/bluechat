@@ -31,7 +31,7 @@ from db import ChatSession, User, async_session, deduct_coins, refund_coins
 from keyboards import desired_gender_keyboard, end_chat_confirm_keyboard, main_reply_keyboard
 
 from .extras import offer_history_deletion
-from .matching import _unpin_queue_message, try_match
+from .matching import _unpin_queue_message, check_room_conflict, try_match
 
 logger = logging.getLogger(__name__)
 
@@ -130,6 +130,17 @@ async def stop_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def next_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = update.effective_user.id
+
+    # عضوِ اتاق (یا منتظرِ اتاق) نباید وارد ۱به۱ بشه؛ مثلِ start_chat
+    room_conflict = await check_room_conflict(user_id)
+    if room_conflict:
+        await update.effective_message.reply_text(room_conflict)
+        return
+
+    # توی صفه: دوباره سکه کم نکن و صف رو دوباره نساز
+    if await rc.is_waiting(user_id):
+        await update.effective_message.reply_text("در حال حاضر توی صف انتظاری. کمی صبر کن 🙂")
+        return
 
     prev_partner = await rc.get_partner(user_id)
     prev_msg_count = 0

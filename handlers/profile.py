@@ -282,10 +282,31 @@ async def handle_profile_photo_input(update: Update, context: ContextTypes.DEFAU
         await update.message.reply_text("لطفاً یه عکس (نه فایل یا چیز دیگه) بفرست، یا /cancel برای انصراف:")
         return True
 
-    telegram_user = update.effective_user
-    largest_photo = update.message.photo[-1]
+    if context.user_data.get("photo_checking"):
+        await update.message.reply_text("⏳ عکسِ قبلی هنوز در حال بررسیه، یه لحظه صبر کن.")
+        return True
 
+    largest_photo = update.message.photo[-1]
+    context.user_data["photo_checking"] = True
     await update.message.reply_text("⏳ در حال بررسی عکس...")
+
+    # دانلود + Gemini ممکنه چند ثانیه طول بکشه؛ آپدیت‌ها یکی‌یکی پردازش
+    # می‌شن، پس اینجا await کردنش کلِ ربات رو برای همه منتظر می‌ذاشت.
+    context.application.create_task(
+        _check_and_save_profile_photo(update, context, largest_photo), update=update
+    )
+    return True
+
+
+async def _check_and_save_profile_photo(update: Update, context: ContextTypes.DEFAULT_TYPE, largest_photo) -> None:
+    try:
+        await _check_and_save_profile_photo_impl(update, context, largest_photo)
+    finally:
+        context.user_data.pop("photo_checking", None)
+
+
+async def _check_and_save_profile_photo_impl(update: Update, context: ContextTypes.DEFAULT_TYPE, largest_photo) -> None:
+    telegram_user = update.effective_user
 
     try:
         tg_file = await context.bot.get_file(largest_photo.file_id)
@@ -293,7 +314,7 @@ async def handle_profile_photo_input(update: Update, context: ContextTypes.DEFAU
     except Exception:
         logger.exception("خطا در دانلود عکس از تلگرام برای بررسی moderation.")
         await update.message.reply_text("⚠️ مشکلی در دریافت عکس پیش اومد. دوباره امتحان کن.")
-        return True
+        return
 
     result = await check_image_safety(image_bytes, mime_type="image/jpeg")
 
@@ -305,7 +326,7 @@ async def handle_profile_photo_input(update: Update, context: ContextTypes.DEFAU
             + (f" — {result.reason}" if result.reason else "")
             + "\n\nلطفاً یه عکس مناسب دیگه بفرست، یا /cancel برای انصراف:"
         )
-        return True  # همچنان منتظر عکس جدید می‌مونیم
+        return  # همچنان منتظر عکس جدید می‌مونیم
 
     async with async_session() as session:
         user = await get_or_create_user(session, telegram_user.id)
@@ -326,7 +347,7 @@ async def handle_profile_photo_input(update: Update, context: ContextTypes.DEFAU
         await update.message.reply_text(
             f"✅ عکس پروفایل ثبت شد.\n\n{result_text}", reply_markup=profile_inline_keyboard()
         )
-    return True
+    return
 
 
 async def cancel_profile_edit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

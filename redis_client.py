@@ -192,6 +192,8 @@ local own_gender = ARGV[2]
 local desired_gender = ARGV[3]
 local now = ARGV[4]
 local desired_key_prefix = ARGV[5]
+local excluded = {}
+for id in string.gmatch(ARGV[6] or "", "[^,]+") do excluded[id] = true end
 
 local qkeys = {}
 qkeys["male"] = KEYS[1]
@@ -208,7 +210,7 @@ end
 for _, gender in ipairs(candidate_genders) do
     local members = redis.call("ZRANGE", qkeys[gender], 0, -1)
     for _, candidate_id in ipairs(members) do
-        if candidate_id ~= self_id then
+        if candidate_id ~= self_id and not excluded[candidate_id] then
             local candidate_desired = redis.call("GET", desired_key_prefix .. candidate_id)
             if candidate_desired == false or candidate_desired == own_gender then
                 redis.call("ZREM", KEYS[1], candidate_id)
@@ -232,7 +234,9 @@ return false
 _match_or_enqueue_script = r.register_script(_MATCH_OR_ENQUEUE_LUA)
 
 
-async def atomic_match_or_enqueue(user_id: int, desired_gender: Optional[str]) -> tuple[bool, Optional[int]]:
+async def atomic_match_or_enqueue(
+    user_id: int, desired_gender: Optional[str], exclude_ids=()
+) -> tuple[bool, Optional[int]]:
     """جایگزینِ atomic برای «pop_matching_waiting بعد enqueue»؛ توی یه
     round-trip واحد یا یه partnerِ سازگار پیدا و claim می‌کنه، یا (اگه
     کسی نبود) خودِ کاربر رو توی صفِ جنسیتِ خودش enqueue می‌کنه.
@@ -260,6 +264,7 @@ async def atomic_match_or_enqueue(user_id: int, desired_gender: Optional[str]) -
             desired_gender or "",
             time.time(),
             KEY_USER_DESIRED_GENDER.format(user_id=""),
+            ",".join(str(i) for i in exclude_ids),
         ],
     )
     return True, (int(result) if result else None)
@@ -327,6 +332,7 @@ async def clear_partner(user_id: int) -> Optional[int]:
     if partner_id is not None:
         await r.delete(KEY_PARTNER.format(user_id=partner_id))
         await r.delete(KEY_SECURE_CHAT.format(user_id=user_id))
+        await r.delete(KEY_SECURE_CHAT.format(user_id=partner_id))
         await r.delete(KEY_CHAT_START.format(user_id=user_id))
         await r.delete(KEY_CHAT_START.format(user_id=partner_id))
         await r.delete(KEY_CHAT_PAYER.format(user_id=user_id))
@@ -335,15 +341,18 @@ async def clear_partner(user_id: int) -> Optional[int]:
     return partner_id
 
 
-async def link_messages(user_a: int, msg_a: int, user_b: int, msg_b: int) -> None:
+async def link_messages(
+    user_a: int, msg_a: int, user_b: int, msg_b: int, session_id: Optional[int] = None
+) -> None:
+    sid = "" if session_id is None else str(session_id)
     await r.set(
         KEY_MESSAGE_MAP.format(user_id=user_a, msg_id=msg_a),
-        f"{user_b}:{msg_b}",
+        f"{user_b}:{msg_b}:{sid}",
         ex=TTL_MESSAGE_MAP,
     )
     await r.set(
         KEY_MESSAGE_MAP.format(user_id=user_b, msg_id=msg_b),
-        f"{user_a}:{msg_a}",
+        f"{user_a}:{msg_a}:{sid}",
         ex=TTL_MESSAGE_MAP,
     )
 
@@ -352,8 +361,21 @@ async def get_linked_message(user_id: int, message_id: int) -> Optional[tuple[in
     val = await r.get(KEY_MESSAGE_MAP.format(user_id=user_id, msg_id=message_id))
     if not val:
         return None
-    partner_id_str, partner_msg_str = val.split(":")
-    return int(partner_id_str), int(partner_msg_str)
+    parts = val.split(":")
+    return int(parts[0]), int(parts[1])
+
+
+async def get_linked_message_session(
+    user_id: int, message_id: int
+) -> Optional[tuple[int, int, Optional[int]]]:
+    """مثلِ get_linked_message ولی session_idِ چتِ مبدا رو هم برمی‌گردونه
+    (None برای لینک‌های قدیمیِ بدونِ سشن)."""
+    val = await r.get(KEY_MESSAGE_MAP.format(user_id=user_id, msg_id=message_id))
+    if not val:
+        return None
+    parts = val.split(":")
+    sid = int(parts[2]) if len(parts) > 2 and parts[2] else None
+    return int(parts[0]), int(parts[1]), sid
 
 
 def _history_session_key(session_id: Optional[int], user_a: int, user_b: Optional[int] = None) -> str:
@@ -756,19 +778,23 @@ def room_join_compatible_genders(room_gender_pref: str) -> list[str]:
     return [room_gender_pref, "any"]
 
 
-async def peek_oldest_room_join_candidate(compatible_genders: list[str]) -> Optional[tuple[int, str]]:
+async def peek_oldest_room_join_candidate(
+    compatible_genders: list[str], exclude: Optional[set[int]] = None
+) -> Optional[tuple[int, str]]:
     """قدیمی‌ترینِ کاندیدای سازگار رو (بر اساسِ زمانِ ورود، فارغ از
     اینکه تو کدوم باکته) برمی‌گردونه، بدونِ حذف از صف. حذفِ واقعی بعد
     از claim (موفق یا ناموفق) با dequeue_room_join انجام می‌شه."""
     best: tuple[int, str, float] | None = None
     for gender in compatible_genders:
         members = await r.zrange(
-            KEY_ROOM_JOIN_QUEUE_BY_GENDER.format(gender=gender), 0, 0, withscores=True
+            KEY_ROOM_JOIN_QUEUE_BY_GENDER.format(gender=gender), 0, -1, withscores=True
         )
-        if members:
-            uid, score = members[0]
+        for uid, score in members:
+            if exclude and int(uid) in exclude:
+                continue
             if best is None or score < best[2]:
                 best = (int(uid), gender, score)
+            break
     return (best[0], best[1]) if best else None
 
 

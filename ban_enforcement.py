@@ -39,8 +39,19 @@ async def enforce_ban(bot: Bot, user_id: int) -> None:
     """هر دو اثرِ ممکنِ یه بن رو اعمال می‌کنه؛ هرکدوم که مصداق نداشته
     باشه (کاربر نه توی چتِ ۱به۱ بوده نه عضوِ اتاقی) خودش بی‌سروصدا
     هیچ‌کاری نمی‌کنه."""
+    await _leave_queues(user_id)
     await _close_active_1to1_chat(bot, user_id)
     await _remove_from_room(bot, user_id)
+
+
+async def _leave_queues(user_id: int) -> None:
+    """کاربرِ بن‌شده نباید توی صفِ ۱به۱ یا صفِ عضویتِ اتاق بمونه، وگرنه
+    ممکنه به یه نفرِ دیگه وصل بشه."""
+    await rc.dequeue(user_id)
+    await rc.r.delete(rc.KEY_CHAT_PAYER.format(user_id=user_id))
+    desired = await rc.is_waiting_room_join(user_id)
+    if desired is not None:
+        await rc.dequeue_room_join(user_id, desired)
 
 
 async def _close_active_1to1_chat(bot: Bot, user_id: int) -> None:

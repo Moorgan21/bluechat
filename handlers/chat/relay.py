@@ -99,8 +99,16 @@ async def relay_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
         replied_mid = msg.reply_to_message.message_id
         if not await rc.is_own_message(user_id, replied_mid):
-            if await _linked_in_current_chat(user_id, replied_mid, partner_id) is None:
-                await update.message.reply_text("فقط پیام‌های طرفِ فعلیِ گفتگو رو می‌شه گزارش داد.")
+            linked = await rc.get_linked_message_session(user_id, replied_mid)
+            current_session = await rc.get_session_id(user_id)
+            # پیام باید مالِ همین طرف و همین سشن باشه؛ لینک‌ها ۴۸ ساعت می‌مونن
+            # و ممکنه پیامِ یه چتِ قبلی (حتی با همین آدم) باشه.
+            if (
+                linked is None
+                or linked[0] != partner_id
+                or (linked[2] is not None and current_session is not None and linked[2] != current_session)
+            ):
+                await update.message.reply_text("فقط پیام‌های همین گفتگوی فعلی رو می‌شه گزارش داد.")
                 return
 
         await handle_message_report_reply(update, context, partner_id, msg.reply_to_message)
@@ -144,7 +152,7 @@ async def relay_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         if sent_msg is not None:
             metrics.messages_relayed.inc()
             session_id = await rc.get_session_id(user_id)
-            await rc.link_messages(user_id, msg.message_id, partner_id, sent_msg.message_id)
+            await rc.link_messages(user_id, msg.message_id, partner_id, sent_msg.message_id, session_id)
             await rc.record_message(user_id, msg.message_id, session_id)
             await rc.record_message(partner_id, sent_msg.message_id, session_id)
             await rc.mark_own_message(user_id, msg.message_id)

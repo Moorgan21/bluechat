@@ -259,6 +259,34 @@ async def update_report_verdict(report_id: int, verdict: "ReportVerdict", verdic
             await session.commit()
 
 
+async def get_block_related_ids(user_id: int) -> set[int]:
+    """همه‌ی کاربرانی که با user_id رابطه‌ی بلاک دارن، در هر دو جهت
+    (user_id اون‌ها رو بلاک کرده، یا اون‌ها user_id رو). برای جلوگیری از
+    جفت‌شدنِ دوباره‌ی دو نفرِ بلاک‌شده توی matching."""
+    async with async_session() as session:
+        result = await session.execute(
+            select(BlockedSender.owner_id, BlockedSender.sender_id).where(
+                (BlockedSender.owner_id == user_id) | (BlockedSender.sender_id == user_id)
+            )
+        )
+        ids: set[int] = set()
+        for owner_id, sender_id in result.all():
+            ids.add(sender_id if owner_id == user_id else owner_id)
+        return ids
+
+
+async def has_pending_report_for_session(session_id: int) -> bool:
+    """آیا برای این گفتگو گزارشِ هنوز-قضاوت‌نشده‌ای وجود داره؟ تا وقتی هست،
+    متنِ تاریخچه نباید پاک بشه، وگرنه AI چیزی برای بررسی نداره."""
+    async with async_session() as session:
+        result = await session.execute(
+            select(Report.id)
+            .where(Report.session_id == session_id, Report.verdict == ReportVerdict.pending)
+            .limit(1)
+        )
+        return result.scalar_one_or_none() is not None
+
+
 async def has_chat_report(reporter_id: int, session_id: int) -> bool:
     async with async_session() as session:
         result = await session.execute(
@@ -519,6 +547,13 @@ async def grant_referral_bonus(inviter_id: int, invitee_id: int) -> int | None:
 # اتاق‌های چت
 # -------------------------------------------------------------------------
 
+def _gender_fits_room(user_gender, room_pref) -> bool:
+    """اتاقِ پسرانه/دخترانه فقط عضوِ همون جنسیت می‌پذیره؛ اتاقِ any همه رو."""
+    if room_pref == RoomGenderPref.any:
+        return True
+    return user_gender is not None and getattr(user_gender, "value", user_gender) == room_pref.value
+
+
 async def create_chat_room(
     owner_id: int,
     gender_pref: RoomGenderPref,
@@ -555,6 +590,8 @@ async def create_chat_room(
             return None, "not_found"
         if owner.active_room_id is not None:
             return None, "has_active_room"
+        if not _gender_fits_room(owner.gender, gender_pref):
+            return None, "gender_mismatch"
         if conflict_check is not None:
             conflict_reason = await conflict_check()
             if conflict_reason is not None:
@@ -616,6 +653,8 @@ async def join_chat_room(
             return None, "not_found"
         if user.active_room_id is not None:
             return None, "has_active_room"
+        if not _gender_fits_room(user.gender, room.gender_pref):
+            return None, "gender_mismatch"
         if conflict_check is not None:
             conflict_reason = await conflict_check()
             if conflict_reason is not None:
@@ -987,7 +1026,9 @@ async def list_users_with_active_room() -> list[tuple[int, int]]:
         return [(row[0], row[1]) for row in result.all()]
 
 
-async def find_open_room_for_join(desired_gender: str) -> ChatRoom | None:
+async def find_open_room_for_join(
+    desired_gender: str, user_gender: str | None = None, restrict_to_user_gender: bool = False
+) -> ChatRoom | None:
     """قدیمی‌ترین اتاقِ بازِ دارایِ ظرفیتِ خالی که با desired_gender
     سازگاره رو برمی‌گردونه (یا None). سازگاری دوطرفه‌ست: desired_gender
     == "any" هر نوع اتاقی رو می‌پذیره، و room.gender_pref == "any" هر
@@ -1000,6 +1041,12 @@ async def find_open_room_for_join(desired_gender: str) -> ChatRoom | None:
         compatible_prefs = [RoomGenderPref.male, RoomGenderPref.female, RoomGenderPref.any]
     else:
         compatible_prefs = [RoomGenderPref(desired_gender), RoomGenderPref.any]
+
+    if restrict_to_user_gender:
+        allowed = {RoomGenderPref.any}
+        if user_gender in ("male", "female"):
+            allowed.add(RoomGenderPref(user_gender))
+        compatible_prefs = [p for p in compatible_prefs if p in allowed]
 
     async with async_session() as session:
         member_counts = (

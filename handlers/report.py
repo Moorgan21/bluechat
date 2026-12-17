@@ -180,6 +180,11 @@ async def report_reason_callback(update: Update, context: ContextTypes.DEFAULT_T
         return
     reported_id, session_id = target
 
+    # بین انتخابِ «گزارش» و انتخابِ دلیل ممکنه مهلتِ ۲دقیقه تموم شده و تاریخچه پاک شده باشه
+    if session_id is not None and not await rc.is_post_chat_window_active(session_id, reporter_id, reported_id):
+        await query.edit_message_text("⚠️ این درخواستِ گزارش دیگه معتبر نیست (مهلتِ ۲دقیقه‌ای گذشته).")
+        return
+
     report_id = await create_chat_report(reporter_id, reported_id, session_id, ReportReason(reason_code))
     if report_id is None:
         await query.edit_message_text(ALREADY_REPORTED_TEXT)

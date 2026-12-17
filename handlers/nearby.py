@@ -55,6 +55,20 @@ NEARBY_RESULT_LIMIT = 50  # حداکثرِ کلِ نتایج در هر شعاع
 NEARBY_PAGE_SIZE = 20  # تعدادِ نمایش‌داده‌شده در هر صفحه
 
 
+LOCATION_UPDATE_MAX_PER_WINDOW = 3
+LOCATION_UPDATE_WINDOW_SECONDS = 60 * 60
+
+
+def _distance_label(distance_m: float) -> str:
+    """فاصله فقط به‌صورتِ بازه‌ی درشت (نه ۱۰۰ متری) نشون داده می‌شه."""
+    km = distance_m / 1000
+    if km < 2:
+        return "کمتر از ۲ کیلومتر"
+    step = 5 if km < 20 else 10
+    upper = int(-(-km // step) * step)
+    return f"حدود {_to_fa(upper - step)} تا {_to_fa(upper)} کیلومتر"
+
+
 async def show_nearby_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     telegram_user = update.effective_user
     async with async_session() as session:
@@ -93,9 +107,23 @@ async def handle_location_message(update: Update, context: ContextTypes.DEFAULT_
     location = update.message.location
     telegram_user = update.effective_user
 
+    # با موقعیتِ جعلی و چندبار تغییر دادنش می‌شد با فاصله‌ی دقیق جای آدم‌ها رو
+    # پیدا کرد (trilateration). پس تعدادِ آپدیتِ موقعیت محدود می‌شه و خودِ
+    # موقعیت به شبکه‌ی ~۱ کیلومتری گرد می‌شه (دقتِ ذخیره‌شده از اول کم می‌شه).
+    key = f"bluechat:loc_updates:{telegram_user.id}"
+    count = await rc.r.incr(key)
+    if count == 1:
+        await rc.r.expire(key, LOCATION_UPDATE_WINDOW_SECONDS)
+    if count > LOCATION_UPDATE_MAX_PER_WINDOW:
+        await update.message.reply_text(
+            "⚠️ بیش از حد موقعیتت رو تغییر دادی. یه ساعت دیگه دوباره امتحان کن.",
+            reply_markup=main_reply_keyboard(),
+        )
+        return
+
     async with async_session() as session:
         user = await get_or_create_user(session, telegram_user.id)
-        user.location = make_point(location.latitude, location.longitude)
+        user.location = make_point(round(location.latitude, 2), round(location.longitude, 2))
         user.location_updated_at = datetime.utcnow()
         await session.commit()
 
@@ -176,7 +204,7 @@ async def show_nearby_users(
             online_label = rc.format_last_seen(last_seen_map.get(candidate.id))
             lines.append(
                 f"• {name} ({profile_line})\n"
-                f"  📏 تقریباً {distance_m / 1000:.1f} کیلومتر — {online_label}"
+                f"  📏 {_distance_label(distance_m)} — {online_label}"
             )
         text = "\n".join(lines)
         keyboard = nearby_keyboard(True, radius_km=radius_km, page=page, has_next=end < total)

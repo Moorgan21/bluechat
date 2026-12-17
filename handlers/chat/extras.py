@@ -25,7 +25,14 @@ from telegram.error import TelegramError
 from telegram.ext import ContextTypes
 
 import redis_client as rc
-from db import User, async_session, clear_photo_file_id, is_sender_blocked, mark_session_history_deleted
+from db import (
+    User,
+    async_session,
+    clear_photo_file_id,
+    has_pending_report_for_session,
+    is_sender_blocked,
+    mark_session_history_deleted,
+)
 from keyboards import end_chat_actions_keyboard, in_chat_reply_keyboard, main_reply_keyboard, public_profile_keyboard
 
 logger = logging.getLogger(__name__)
@@ -182,7 +189,9 @@ async def _auto_purge_session_history_job(context: ContextTypes.DEFAULT_TYPE) ->
     await rc.clear_pending_delete(user_a, user_b, session_id)
     await rc.pop_history(user_a, session_id)
     await rc.pop_history(user_b, session_id)
-    if session_id is not None:
+    # اگه گزارشِ در-انتظارِ قضاوتی هست، متنِ Postgres رو نگه دار تا AI بتونه
+    # بررسیش کنه (پاک‌سازیِ ۲۴ ساعته بعداً اون رو حذف می‌کنه).
+    if session_id is not None and not await has_pending_report_for_session(session_id):
         await mark_session_history_deleted(session_id)
 
 
@@ -243,7 +252,7 @@ async def handle_delete_history_callback(update: Update, context: ContextTypes.D
 
     # حذف واقعیِ متنِ پیام‌ها از Postgres (اگه سشنی برای این جفت وجود
     # داشته باشه). بعد از این، این گفتگو دیگه قابل قضاوتِ AI نیست.
-    if session_id is not None:
+    if session_id is not None and not await has_pending_report_for_session(session_id):
         await mark_session_history_deleted(session_id)
 
     # حالتِ لبه: بینِ پیشنهاد و کلیک، تاریخچه از یه راهِ دیگه (مثلاً

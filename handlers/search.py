@@ -37,7 +37,7 @@ from telegram import Update
 from telegram.ext import ContextTypes
 
 import redis_client as rc
-from db import Gender, User, async_session, deduct_coins, get_or_create_user
+from db import Gender, User, async_session, deduct_coins, get_block_related_ids, get_or_create_user
 from handlers.chat import check_room_conflict, try_match
 from keyboards import search_city_keyboard, search_distance_keyboard, search_province_keyboard, search_users_keyboard
 
@@ -242,6 +242,7 @@ async def run_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
     async with async_session() as session:
         me = await get_or_create_user(session, user_id)
+        my_gender = me.gender.value if me.gender is not None else None
         if not is_profile_complete(me):
             await query.answer()
             await start_onboarding(update, context)
@@ -254,6 +255,11 @@ async def run_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
     if await rc.get_partner(user_id) is not None:
         await query.edit_message_text("الان توی یه گفتگو هستی.")
+        return
+
+    # توی صفه: نه دوباره سکه کم کن نه دوباره وارد صف شو
+    if await rc.is_waiting(user_id):
+        await query.edit_message_text("در حال حاضر توی صف انتظاری. کمی صبر کن 🙂")
         return
 
     # کسر سکه اگه فیلتر جنسیت داشت
@@ -269,12 +275,14 @@ async def run_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             return
         await rc.set_chat_payer(user_id)
 
+    blocked_ids = await get_block_related_ids(user_id)
     candidate_ids: list[int] = []
     for gender in rc.PARTNER_GENDERS:
         members = await rc.r.zrange(rc.KEY_WAITING_QUEUE_BY_GENDER.format(gender=gender), 0, -1)
-        candidate_ids.extend(int(m) for m in members if int(m) != user_id)
+        candidate_ids.extend(int(m) for m in members if int(m) != user_id and int(m) not in blocked_ids)
 
     matched_id = None
+    match_ids: list[int] = []
     if candidate_ids and (
         filters_.get("gender") or filters_.get("min_age") or filters_.get("province") or filters_.get("distance")
     ):
@@ -296,6 +304,7 @@ async def run_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             else:
                 stmt = select(User).where(User.id.in_(candidate_ids))
 
+            stmt = stmt.where(User.is_banned.is_(False))
             if filters_.get("gender"):
                 stmt = stmt.where(User.gender == Gender(filters_["gender"]))
             if filters_.get("min_age") and filters_.get("max_age"):
@@ -313,18 +322,30 @@ async def run_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
             result = await session.execute(stmt)
             matches = [row[0] for row in result.all()] if has_distance_filter else result.scalars().all()
-            if matches:
-                matched_id = matches[0].id
+            match_ids = [m.id for m in matches]
 
-    if matched_id is not None:
+    # کاندیدا هم ترجیحِ جنسیتیِ خودش رو داره (مثلاً «فقط دختر»)؛ باید با
+    # جنسیتِ ما بخونه. اولین کاندیدای سازگار و claim‌شده انتخاب می‌شه.
+    for cand_id in match_ids:
+        cand_desired = await rc.get_desired_gender(cand_id)
+        if cand_desired is not None and cand_desired != my_gender:
+            continue
         # dequeue با ZREM اتمیکه، فقط یه کوروتین True می‌گیره پس double-claim نمی‌شه
-        if not await rc.dequeue(matched_id):
-            matched_id = None
-        elif await rc.get_partner(matched_id) is not None:
-            matched_id = None
+        if not await rc.dequeue(cand_id):
+            continue
+        if await rc.get_partner(cand_id) is not None:
+            continue
+        matched_id = cand_id
+        break
 
     if matched_id is not None:
         await rc.dequeue(user_id)
+        from handlers.chat.matching import _unpin_queue_message
+        import metrics
+
+        await _unpin_queue_message(matched_id, context)
+        metrics.chats_started.inc()
+        metrics.active_chats.inc()
         await rc.set_partner(user_id, matched_id)
         await query.edit_message_text("✅ یک کاربر منطبق با فیلترهات پیدا شد! گفتگو شروع شد.")
         from db import ChatSession, increment_total_chats

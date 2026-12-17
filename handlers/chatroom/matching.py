@@ -99,13 +99,23 @@ async def try_join_room(user_id: int, desired_gender: str, context: ContextTypes
     """اول یه تلاشِ فوری می‌کنه؛ اگه اتاقِ بازِ سازگاری با جا پیدا شد،
     مستقیم claim می‌کنه. وگرنه وارد صف می‌شه و منتظرِ trigger (ساختِ
     اتاقِ جدید یا آزادشدنِ جا) یا تایم‌اوتِ ۲دقیقه‌ای می‌مونه."""
-    room = await find_open_room_for_join(desired_gender)
+    own_gender = await rc._user_gender_str(user_id)
+    room = await find_open_room_for_join(desired_gender, own_gender, restrict_to_user_gender=True)
     if room is not None:
         joined_room, error = await join_chat_room(
             user_id, room.id, conflict_check=lambda: _redis_conflict_check(user_id)
         )
         if joined_room is not None:
             await _notify_room_join_success(user_id, joined_room, context)
+            return
+        if error == "gender_mismatch":
+            await refund_coins(user_id, ROOM_JOIN_COST, "room_join_gender_refund")
+            try:
+                await context.bot.send_message(
+                    user_id, "⚠️ جنسیتِ پروفایلت با این اتاق نمی‌خونه؛ جستجو لغو شد و سکه‌ت برگشت."
+                )
+            except TelegramError:
+                pass
             return
         if error in ("in_1to1", "in_queue"):
             # بینِ کلیکِ عضویت و همین لحظه، وارد چتِ ۱به۱ یا صفش شده؛
@@ -209,8 +219,9 @@ async def try_fill_room_from_queue(room_id: int, context: ContextTypes.DEFAULT_T
 
     compatible_genders = rc.room_join_compatible_genders(room.gender_pref.value)
 
+    skipped: set[int] = set()
     while True:
-        candidate = await rc.peek_oldest_room_join_candidate(compatible_genders)
+        candidate = await rc.peek_oldest_room_join_candidate(compatible_genders, exclude=skipped)
         if candidate is None:
             return
 
@@ -218,6 +229,11 @@ async def try_fill_room_from_queue(room_id: int, context: ContextTypes.DEFAULT_T
         joined_room, error = await join_chat_room(
             candidate_id, room_id, conflict_check=lambda: _redis_conflict_check(candidate_id)
         )
+
+        if error == "gender_mismatch":
+            # جنسیتِ این کاندیدا به این اتاق نمی‌خونه؛ تو صف می‌مونه برای اتاقِ مناسبِ بعدی
+            skipped.add(candidate_id)
+            continue
 
         if error in ("room_full", "room_not_open", "not_found"):
             # مشکل از خودِ اتاقه، نه از کاندیدا؛ دست‌نخورده تو صف

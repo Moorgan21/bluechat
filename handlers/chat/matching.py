@@ -31,8 +31,10 @@ from db import (
     User,
     async_session,
     deduct_coins,
+    get_block_related_ids,
     get_or_create_user,
     increment_total_chats,
+    is_user_banned,
     refund_coins,
 )
 from keyboards import (
@@ -70,9 +72,20 @@ async def try_match(user_id: int, context: ContextTypes.DEFAULT_TYPE, desired_ge
     redis_client.atomic_match_or_enqueue) پس دیگه فاصله‌ی race بینِ
     «چک‌کردن» و «صف‌شدن» وجود نداره. اگه پیدا نشد، پیامِ صف رو پین
     می‌کنه و یه job برای timeout دو دقیقه‌ای زمان‌بندی می‌کنه."""
-    entered, partner_id = await rc.atomic_match_or_enqueue(user_id, desired_gender)
+    excluded = await get_block_related_ids(user_id)
+    for _ in range(10):
+        entered, partner_id = await rc.atomic_match_or_enqueue(user_id, desired_gender, excluded)
+        if not entered or partner_id is None:
+            break
+        if not await is_user_banned(partner_id):
+            break
+        # کاربرِ بن‌شده‌ی مانده در صف: از صف درآمده، پس نادیده‌اش بگیر و دوباره بگرد
+        excluded = excluded | {partner_id}
 
     if not entered:
+        if await rc.is_chat_payer(user_id):
+            await refund_coins(user_id, rc.CHAT_COIN_COST, "search_failed_refund")
+            await rc.r.delete(rc.KEY_CHAT_PAYER.format(user_id=user_id))
         await context.bot.send_message(
             user_id,
             "⚠️ برای ورود به صف باید جنسیتت توی پروفایل تنظیم شده باشه. "

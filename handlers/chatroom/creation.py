@@ -224,6 +224,9 @@ async def _handle_capacity_selected(update: Update, context: ContextTypes.DEFAUL
     if error == "has_active_room":
         await query.edit_message_text("⚠️ همین الان یه اتاقِ فعال داری. اول باید ببندیش یا حذفش کنی.")
         return
+    if error == "gender_mismatch":
+        await query.edit_message_text("⚠️ جنسیتِ پروفایلت با نوعِ این اتاق نمی‌خونه.")
+        return
     if error == "in_1to1":
         await query.edit_message_text("⚠️ الان توی یه گفتگوی ۱به۱ فعالی. اول اون رو تموم کن.")
         return
