@@ -29,6 +29,16 @@ async def _notify_already_processed(bot: Bot, reporter_id: int) -> None:
         pass
 
 
+async def notify_gave_up(bot: Bot, reporter_id: int) -> None:
+    try:
+        await bot.send_message(
+            reporter_id,
+            "⚠️ با چند بار تلاش هم بررسیِ خودکارِ گزارشت انجام نشد و بابتش اقدامی صورت نگرفت.",
+        )
+    except TelegramError:
+        pass
+
+
 async def notify_chat_verdict(bot: Bot, reporter_id: int, reported_id: int, result: dict) -> None:
     verdict = result.get("verdict")
 

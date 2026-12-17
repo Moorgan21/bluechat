@@ -39,7 +39,9 @@ from telegram import Update
 from telegram.ext import ContextTypes
 
 import redis_client as rc
-from db import Gender, User, async_session, deduct_coins, get_block_related_ids, get_or_create_user, refund_coins
+from sqlalchemy import or_
+
+from db import MIN_AGE, Gender, User, async_session, deduct_coins, get_block_related_ids, get_or_create_user, refund_coins
 from handlers.chat import check_room_conflict, try_match
 from keyboards import search_city_keyboard, search_distance_keyboard, search_province_keyboard, search_users_keyboard
 
@@ -216,8 +218,8 @@ async def handle_search_age_input(update: Update, context: ContextTypes.DEFAULT_
         return True
 
     min_age, max_age = int(parts[0]), int(parts[1])
-    if min_age > max_age or min_age < 10 or max_age > 99:
-        await update.message.reply_text("بازه‌ی نامعتبره. یه بازه‌ی منطقی بین ۱۰ تا ۹۹ بفرست:")
+    if min_age > max_age or min_age < MIN_AGE or max_age > 99:
+        await update.message.reply_text("بازه‌ی نامعتبره. یه بازه‌ی منطقی بین ۱۳ تا ۹۹ بفرست:")
         return True
 
     filters_ = context.user_data.setdefault(FILTERS_KEY, {})
@@ -306,7 +308,7 @@ async def run_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             else:
                 stmt = select(User).where(User.id.in_(candidate_ids))
 
-            stmt = stmt.where(User.is_banned.is_(False))
+            stmt = stmt.where(User.is_banned.is_(False), or_(User.age.is_(None), User.age >= MIN_AGE))
             if filters_.get("gender"):
                 stmt = stmt.where(User.gender == Gender(filters_["gender"]))
             if filters_.get("min_age") and filters_.get("max_age"):
@@ -349,7 +351,6 @@ async def run_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
         await _unpin_queue_message(matched_id, context)
         metrics.chats_started.inc()
-        metrics.active_chats.inc()
         await query.edit_message_text("✅ یک کاربر منطبق با فیلترهات پیدا شد! گفتگو شروع شد.")
         from db import ChatSession, increment_total_chats
         from keyboards import in_chat_reply_keyboard

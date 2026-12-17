@@ -39,7 +39,9 @@ from telegram import KeyboardButton, ReplyKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
 import redis_client as rc
-from db import User, async_session, get_or_create_user, make_point
+from sqlalchemy import or_
+
+from db import MIN_AGE, User, async_session, get_or_create_user, make_point
 from keyboards import main_reply_keyboard, nearby_keyboard
 
 _FA_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
@@ -174,6 +176,7 @@ async def show_nearby_users(
             .where(
                 User.id != me.id,
                 User.is_banned.is_(False),
+                or_(User.age.is_(None), User.age >= MIN_AGE),
                 User.location.isnot(None),
                 User.location_updated_at >= cutoff,
                 ST_DWithin(User.location, me.location, radius_km * 1000),

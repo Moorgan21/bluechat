@@ -1,5 +1,6 @@
 """تست‌های صفِ مطمئنِ جاب‌های AI و ثبتِ یک‌باره‌ی رأی."""
 
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from sqlalchemy import delete, select
@@ -46,7 +47,19 @@ async def test_failed_job_is_retried_then_buried():
             assert await _lengths() == (1, 0, 0)
             raw = await rc.reserve_ai_job(timeout=1)
             assert f'"attempts": {attempt}' in raw
-        await worker._run_job(MagicMock(), raw)
+        for later, delay in enumerate(worker.LATER_DELAYS, start=1):
+            await worker._run_job(MagicMock(), raw)
+            assert await _lengths() == (0, 0, 0)
+            ((deferred, due),) = await rc.r.zrange(rc.KEY_AI_DELAYED, 0, -1, withscores=True)
+            assert f'"later": {later}' in deferred
+            assert abs(due - time.time() - delay) < 5
+            assert await rc.promote_due_ai_jobs() == 0
+            await rc.r.zadd(rc.KEY_AI_DELAYED, {deferred: 0})
+            assert await rc.promote_due_ai_jobs() == 1
+            raw = await rc.reserve_ai_job(timeout=1)
+        with patch("worker.notify_gave_up", new=AsyncMock()) as gave_up:
+            await worker._run_job(MagicMock(), raw)
+        gave_up.assert_awaited_once()
     assert await _lengths() == (0, 0, 1)
 
 

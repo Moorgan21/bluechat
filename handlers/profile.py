@@ -28,7 +28,7 @@ from datetime import datetime
 from telegram import Update
 from telegram.ext import ContextTypes
 
-from db import Gender, async_session, clear_photo_file_id, get_or_create_user, grant_referral_bonus
+from db import MIN_AGE, Gender, async_session, clear_photo_if_invalid, get_or_create_user, grant_referral_bonus
 from keyboards import cancel_keyboard, city_keyboard, gender_selection_keyboard, profile_inline_keyboard, province_keyboard
 from moderation import check_image_safety
 
@@ -96,10 +96,10 @@ async def show_profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 chat_id, photo_file_id, caption=text, reply_markup=profile_inline_keyboard()
             )
             return
-        except Exception:
-            # file_id دیگه معتبر نیست، از DB پاکش می‌کنیم و به کاربر خبر می‌دیم
-            await clear_photo_file_id(telegram_user.id)
-            text += "\n\n⚠️ عکس پروفایلت نامعتبر شده. از «🖼 عکس پروفایل» دوباره آپلود کن."
+        except Exception as e:
+            # فقط اگه file_id واقعاً نامعتبر باشه پاک می‌شه؛ خطای موقت نه
+            if await clear_photo_if_invalid(telegram_user.id, e):
+                text += "\n\n⚠️ عکس پروفایلت نامعتبر شده. از «🖼 عکس پروفایل» دوباره آپلود کن."
 
     if update.callback_query:
         await update.callback_query.edit_message_text(text, reply_markup=profile_inline_keyboard())
@@ -180,12 +180,10 @@ async def gender_callback_router(update: Update, context: ContextTypes.DEFAULT_T
             await query.message.reply_photo(
                 photo_file_id, caption=caption, reply_markup=profile_inline_keyboard()
             )
-        except Exception:
-            await clear_photo_file_id(telegram_user.id)
-            await query.message.reply_text(
-                caption + "\n\n⚠️ عکس پروفایلت نامعتبر شده. از «🖼 عکس پروفایل» دوباره آپلود کن.",
-                reply_markup=profile_inline_keyboard(),
-            )
+        except Exception as e:
+            if await clear_photo_if_invalid(telegram_user.id, e):
+                caption += "\n\n⚠️ عکس پروفایلت نامعتبر شده. از «🖼 عکس پروفایل» دوباره آپلود کن."
+            await query.message.reply_text(caption, reply_markup=profile_inline_keyboard())
     else:
         await query.message.reply_text(caption, reply_markup=profile_inline_keyboard())
 
@@ -206,9 +204,9 @@ async def _send_profile_updated(
         try:
             await msg.reply_photo(photo_file_id, caption=caption, reply_markup=profile_inline_keyboard())
             return
-        except Exception:
-            await clear_photo_file_id(user_id)
-            caption += "\n\n⚠️ عکس پروفایلت نامعتبر شده. از «🖼 عکس پروفایل» دوباره آپلود کن."
+        except Exception as e:
+            if await clear_photo_if_invalid(user_id, e):
+                caption += "\n\n⚠️ عکس پروفایلت نامعتبر شده. از «🖼 عکس پروفایل» دوباره آپلود کن."
     await msg.reply_text(caption, reply_markup=profile_inline_keyboard())
 
 
@@ -252,8 +250,8 @@ async def handle_profile_text_input(update: Update, context: ContextTypes.DEFAUL
                 return True
             user.bio = text
         elif awaiting == "age":
-            if not text.isdigit() or not (10 <= int(text) <= 99):
-                await update.message.reply_text("لطفاً یه سن معتبر (بین ۱۰ تا ۹۹) به‌صورت عدد بفرست:")
+            if not text.isdigit() or not (MIN_AGE <= int(text) <= 99):
+                await update.message.reply_text("لطفاً یه سن معتبر (بین ۱۳ تا ۹۹) به‌صورت عدد بفرست:")
                 return True
             user.age = int(text)
         elif awaiting == "city":
@@ -410,8 +408,8 @@ async def handle_onboarding_text_input(update: Update, context: ContextTypes.DEF
         return True
 
     if step == "age":
-        if not text.isdigit() or not (10 <= int(text) <= 99):
-            await update.message.reply_text("لطفاً یه سن معتبر (بین ۱۰ تا ۹۹) به‌صورت عدد بفرست:")
+        if not text.isdigit() or not (MIN_AGE <= int(text) <= 99):
+            await update.message.reply_text("لطفاً یه سن معتبر (بین ۱۳ تا ۹۹) به‌صورت عدد بفرست:")
             return True
         async with async_session() as session:
             user = await get_or_create_user(session, telegram_user.id)

@@ -28,7 +28,7 @@ import redis_client as rc
 from db import (
     User,
     async_session,
-    clear_photo_file_id,
+    clear_photo_if_invalid,
     has_pending_report_for_session,
     is_sender_blocked,
     mark_session_history_deleted,
@@ -84,8 +84,8 @@ async def show_partner_profile(update: Update, context: ContextTypes.DEFAULT_TYP
             await context.bot.send_photo(
                 update.effective_chat.id, partner.photo_file_id, caption=text, reply_markup=keyboard
             )
-        except TelegramError:
-            await clear_photo_file_id(partner_id)
+        except TelegramError as e:
+            await clear_photo_if_invalid(partner_id, e)
             await update.message.reply_text(text, reply_markup=keyboard)
     else:
         await update.message.reply_text(text, reply_markup=keyboard)

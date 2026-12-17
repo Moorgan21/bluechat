@@ -31,7 +31,7 @@ from ban_enforcement import enforce_ban
 from db import is_user_banned
 from judge import judge_report
 from profile_judge import judge_profile_report
-from verdict_notify import notify_chat_verdict, notify_profile_verdict
+from verdict_notify import notify_chat_verdict, notify_gave_up, notify_profile_verdict
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 
@@ -44,6 +44,9 @@ logger = logging.getLogger("bluechat.worker")
 MAX_ATTEMPTS = 3
 # کوتاه نگه داشته شده چون تاریخچه‌ی گفتگو ۲ دقیقه بعد از پایانِ چت پاک می‌شه
 RETRY_DELAYS = (10, 30)
+# بعد از تلاش‌های بالا، اگه AI هنوز جواب نداده بود: ۱۰ دقیقه، ۱ ساعت،
+# ۳ ساعت، ۶ ساعت و ۱۲ ساعت بعد دوباره (جمعاً حدودِ ۲۲ ساعت)
+LATER_DELAYS = (600, 3600, 3 * 3600, 6 * 3600, 12 * 3600)
 JOB_TYPES = ("chat_report", "profile_report")
 
 
@@ -55,9 +58,12 @@ async def _enforce_existing_bans(bot: Bot, *user_ids: int) -> None:
             await enforce_ban(bot, user_id)
 
 
-async def _process_job(bot: Bot, job: dict, final_attempt: bool = True) -> bool:
+async def _process_job(
+    bot: Bot, job: dict, final_attempt: bool = True, notify_pending: bool = True
+) -> bool:
     """True یعنی جاب تموم شده؛ False یعنی قضاوت انجام نشده و باید دوباره
-    تلاش بشه. پیامِ خطا فقط توی تلاشِ آخر برای کاربر فرستاده می‌شه."""
+    تلاش بشه. پیامِ خطا فقط توی تلاشِ آخر و فقط اگه notify_pending باشه
+    برای کاربر فرستاده می‌شه."""
     job_type = job.get("type")
 
     if job_type == "chat_report":
@@ -73,7 +79,7 @@ async def _process_job(bot: Bot, job: dict, final_attempt: bool = True) -> bool:
         except Exception:
             logger.exception("خطا در judge_report report_id=%s", job.get("report_id"))
             result = {"verdict": "pending"}
-        if result.get("verdict") == "pending" and not final_attempt:
+        if result.get("verdict") == "pending" and not (final_attempt and notify_pending):
             return False
         metrics.ai_jobs_done.labels(type="chat_report").inc()
         await notify_chat_verdict(bot, job["reporter_id"], job["reported_id"], result)
@@ -103,7 +109,7 @@ async def _process_job(bot: Bot, job: dict, final_attempt: bool = True) -> bool:
         except Exception:
             logger.exception("خطا در judge_profile_report id=%s", job.get("profile_report_id"))
             result = {"verdict": "pending"}
-        if result.get("verdict") == "pending" and not final_attempt:
+        if result.get("verdict") == "pending" and not (final_attempt and notify_pending):
             return False
         metrics.ai_jobs_done.labels(type="profile_report").inc()
         await notify_profile_verdict(bot, job["reporter_id"], job["reported_id"], result)
@@ -136,16 +142,25 @@ async def _run_job(bot: Bot, raw: str) -> None:
 
     attempts = job.get("attempts", 0) + 1
     final_attempt = attempts >= MAX_ATTEMPTS
+    later = job.get("later", 0)
     try:
-        done = await _process_job(bot, job, final_attempt=final_attempt)
+        # کاربر فقط یه بار خبردار می‌شه که بررسی عقب افتاده، نه بعد از هر دور
+        done = await _process_job(bot, job, final_attempt=final_attempt, notify_pending=later == 0)
     except Exception:
         logger.exception("خطا در پردازشِ جاب type=%s تلاشِ %d", job_type, attempts)
         done = False
 
     if done:
         await rc.ack_ai_job(raw)
+    elif final_attempt and later < len(LATER_DELAYS):
+        logger.warning("بررسیِ جاب type=%s به %d ثانیه بعد موکول شد", job_type, LATER_DELAYS[later])
+        # دورهای بعدی هرکدوم یه تلاش‌ان
+        await rc.defer_ai_job(
+            raw, {**job, "attempts": MAX_ATTEMPTS - 1, "later": later + 1}, LATER_DELAYS[later]
+        )
     elif final_attempt:
-        logger.error("جاب بعد از %d تلاش ناموفق موند: type=%s", attempts, job_type)
+        logger.error("جاب بعد از همه‌ی تلاش‌ها ناموفق موند: type=%s", job_type)
+        await notify_gave_up(bot, job["reporter_id"])
         await rc.bury_ai_job(raw)
     else:
         # تا پایانِ صبر، جاب توی لیستِ «در حال پردازش» می‌مونه
@@ -183,6 +198,7 @@ async def main() -> None:
     tasks: set[asyncio.Task] = set()
     while True:
         try:
+            await rc.promote_due_ai_jobs()
             raw = await rc.reserve_ai_job(timeout=5)
             if raw is None:
                 continue

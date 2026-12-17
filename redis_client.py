@@ -25,6 +25,7 @@ state لحظه‌ایِ گفتگو رو نگه می‌داره.
 
 import json
 import os
+import time
 from typing import NamedTuple, Optional
 
 import redis.asyncio as redis
@@ -495,6 +496,14 @@ async def end_chat(user_id: int) -> Optional[EndedChat]:
 async def unpair(user_id: int) -> None:
     """جفتی که همین الان ساخته شد و نباید می‌شد رو باز می‌کنه."""
     await _run_end_chat(user_id, "unpair")
+
+
+async def count_active_chats() -> int:
+    """تعدادِ جفت‌های فعال، از روی خودِ کلیدهای partner (هر جفت دو کلید).
+    SCAN ممکنه یه کلید رو دوبار برگردونه، برای همین set."""
+    pattern = KEY_PARTNER.format(user_id="*")
+    keys = {key async for key in r.scan_iter(match=pattern, count=1000)}
+    return len(keys) // 2
 
 
 async def get_chat_start(user_id: int) -> Optional[float]:
@@ -1179,6 +1188,8 @@ KEY_AI_JOBS = "bluechat:ai_jobs"
 KEY_AI_PROCESSING = "bluechat:ai_jobs:processing"
 # جابی که بعد از همه‌ی تلاش‌ها ناموفق مونده (برای بررسیِ دستی)
 KEY_AI_DEAD = "bluechat:ai_jobs:dead"
+# جابی که AI فعلاً جوابش رو نداده؛ ZSET با score = زمانِ تلاشِ بعدی
+KEY_AI_DELAYED = "bluechat:ai_jobs:delayed"
 
 
 async def push_ai_job(job: dict) -> None:
@@ -1216,6 +1227,28 @@ async def bury_ai_job(raw: str) -> None:
         pipe.lrem(KEY_AI_PROCESSING, 1, raw)
         pipe.lpush(KEY_AI_DEAD, raw)
         await pipe.execute()
+
+
+async def defer_ai_job(raw: str, job: dict, delay: int) -> None:
+    async with r.pipeline(transaction=True) as pipe:
+        pipe.lrem(KEY_AI_PROCESSING, 1, raw)
+        pipe.zadd(KEY_AI_DELAYED, {json.dumps(job, ensure_ascii=False): time.time() + delay})
+        await pipe.execute()
+
+
+_PROMOTE_AI_JOBS_LUA = """
+local due = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, 100)
+for _, raw in ipairs(due) do
+    redis.call('ZREM', KEYS[1], raw)
+    redis.call('LPUSH', KEYS[2], raw)
+end
+return #due
+"""
+
+
+async def promote_due_ai_jobs() -> int:
+    """جاب‌های به‌تعویق‌افتاده‌ای که وقتشون رسیده رو atomic به صف برمی‌گردونه."""
+    return await r.eval(_PROMOTE_AI_JOBS_LUA, 2, KEY_AI_DELAYED, KEY_AI_JOBS, time.time())
 
 
 async def recover_ai_jobs() -> int:

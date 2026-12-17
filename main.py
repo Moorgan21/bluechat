@@ -53,7 +53,18 @@ import redis_client as rc
 import metrics
 import spam_guard
 from update_processor import PerUserUpdateProcessor
-from db import init_db, get_or_create_user, async_session, is_sender_blocked, is_user_banned, refund_coins
+from ban_enforcement import enforce_min_age
+from db import (
+    MIN_AGE,
+    async_session,
+    get_or_create_user,
+    init_db,
+    is_sender_blocked,
+    is_user_banned,
+    is_user_underage,
+    list_underage_user_ids,
+    refund_coins,
+)
 from handlers import pending
 from handlers import anon_note, chat, chatroom, coins, menu, nearby, profile, public_profile, report, search, settings
 
@@ -221,19 +232,23 @@ async def reject_banned_users(update: Update, context: ContextTypes.DEFAULT_TYPE
     user = update.effective_user
     if user is None:
         return
-    if not await is_user_banned(user.id):
+    if await is_user_banned(user.id):
+        alert = "🚫 حساب شما مسدود شده است."
+        notice = "🚫 حسابِ شما به‌دلیلِ نقضِ قوانین مسدود شده و امکانِ استفاده از ربات رو ندارید."
+    elif await is_user_underage(user.id):
+        await enforce_min_age(context.bot, user.id)
+        alert = notice = f"حداقل سن برای استفاده از بلو چت {MIN_AGE} ساله، برای همین فعلاً نمی‌تونی از ربات استفاده کنی."
+    else:
         return
 
     if update.callback_query is not None:
         try:
-            await update.callback_query.answer("🚫 حساب شما مسدود شده است.", show_alert=True)
+            await update.callback_query.answer(alert, show_alert=True)
         except TelegramError:
             pass
     elif update.effective_message is not None and await rc.should_send_ban_notice(user.id):
         try:
-            await update.effective_message.reply_text(
-                "🚫 حسابِ شما به‌دلیلِ نقضِ قوانین مسدود شده و امکانِ استفاده از ربات رو ندارید."
-            )
+            await update.effective_message.reply_text(notice)
         except TelegramError:
             pass
 
@@ -619,11 +634,28 @@ async def _update_metrics_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     except Exception:
         pass
 
+    # از روی Redis، نه inc/dec: چت‌ها از چند مسیر (و از پروسه‌ی worker) باز
+    # و بسته می‌شن و با ری‌استارت هم باقی می‌مونن.
+    try:
+        metrics.active_chats.set(await rc.count_active_chats())
+    except Exception:
+        pass
+
 
 async def _expired_queue_sweep_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     """صفِ Redis با ری‌استارت پاک نمی‌شه ولی تایمرها چرا؛ این job ورودی‌های
     جامونده رو با بازگشتِ سکه می‌بنده."""
     await chat.sweep_expired_queue(context)
+
+
+async def _min_age_sweep_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """کاربرهای زیرِ حداقلِ سن که از قبل توی چت یا اتاق‌ان ممکنه هیچ‌وقت
+    پیامی ندن که به گیت برسن، ولی پیامِ بقیه بهشون می‌رسه."""
+    for user_id in await list_underage_user_ids():
+        try:
+            await enforce_min_age(context.bot, user_id)
+        except Exception:
+            logger.exception("اعمالِ حداقلِ سن برای user_id=%s شکست خورد.", user_id)
 
 
 async def _room_join_sweep_job(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -718,6 +750,7 @@ def main() -> None:
     # هندلرهای گروهِ ۰).
     app.add_handler(MessageHandler(filters.ALL, reject_banned_users), group=-1)
     app.add_handler(CallbackQueryHandler(reject_banned_users), group=-1)
+    app.add_handler(MessageReactionHandler(reject_banned_users), group=-1)
 
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("stop", chat.stop_chat))
@@ -754,6 +787,7 @@ def main() -> None:
     app.job_queue.run_repeating(_purge_old_messages_job, interval=60 * 60 * 24, first=60 * 5)
     app.job_queue.run_repeating(_expired_queue_sweep_job, interval=30, first=5)
     app.job_queue.run_repeating(_room_join_sweep_job, interval=60, first=40)
+    app.job_queue.run_repeating(_min_age_sweep_job, interval=60, first=15)
     app.job_queue.run_repeating(_active_room_mirror_sync_job, interval=60 * 2, first=50)
     app.job_queue.run_repeating(_expire_chat_requests_job, interval=30, first=30)
 

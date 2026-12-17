@@ -206,14 +206,25 @@ async def mark_session_history_deleted(session_id: int) -> None:
 
 async def purge_old_chat_messages(older_than_hours: int = 24) -> int:
     """تمام پیام‌های متنیِ قدیمی‌تر از X ساعت رو حذف می‌کنه (پاک‌سازیِ
-    دوره‌ای خودکار، مستقل از پاک‌کردن دستیِ دوطرفه). خروجی: تعداد رکورد
+    دوره‌ای خودکار، مستقل از پاک‌کردن دستیِ دوطرفه). پیام‌های گفتگویی که
+    گزارشِ هنوز-قضاوت‌نشده داره تا ۴۸ ساعت از ثبتِ گزارش می‌مونن، چون
+    worker تا حدودِ یک روز دوباره تلاش می‌کنه. خروجی: تعداد رکورد
     حذف‌شده."""
     from datetime import timedelta
 
     cutoff = datetime.utcnow() - timedelta(hours=older_than_hours)
     async with async_session() as session:
         result = await session.execute(
-            select(ChatMessage.id).where(ChatMessage.created_at < cutoff)
+            select(ChatMessage.id).where(
+                ChatMessage.created_at < cutoff,
+                ~select(Report.id)
+                .where(
+                    Report.session_id == ChatMessage.session_id,
+                    Report.verdict == ReportVerdict.pending,
+                    Report.created_at > func.now() - timedelta(hours=48),
+                )
+                .exists(),
+            )
         )
         ids = [row[0] for row in result.all()]
         if not ids:
@@ -1105,6 +1116,24 @@ async def is_user_banned(user_id: int) -> bool:
         return bool(value)
 
 
+MIN_AGE = 13
+
+
+async def is_user_underage(user_id: int) -> bool:
+    """True فقط اگه سنِ ثبت‌شده کمتر از MIN_AGE باشه (پروفایل‌های قبل از
+    بالا رفتنِ حداقلِ سن). سنِ ثبت‌نشده اینجا False‌ه."""
+    async with async_session() as session:
+        result = await session.execute(select(User.age).where(User.id == user_id))
+        age = result.scalar_one_or_none()
+        return age is not None and age < MIN_AGE
+
+
+async def list_underage_user_ids() -> list[int]:
+    async with async_session() as session:
+        result = await session.execute(select(User.id).where(User.age < MIN_AGE))
+        return list(result.scalars().all())
+
+
 async def get_user_profile_snapshot(user_id: int) -> dict | None:
     """اطلاعات فعلی پروفایل یک کاربر (برای ارسال به AI موقع گزارشِ
     پروفایل) رو برمی‌گردونه."""
@@ -1233,6 +1262,24 @@ async def update_next_gender_pref(user_id: int, pref: str | None) -> None:
         if user:
             user.next_gender_pref = pref
             await session.commit()
+
+
+_INVALID_FILE_ID_MARKERS = ("file identifier", "file_id", "file id")
+
+
+async def clear_photo_if_invalid(user_id: int, error: Exception) -> bool:
+    """فقط وقتی عکس رو پاک می‌کنه که تلگرام صریحاً گفته file_id نامعتبره.
+    timeout، قطعیِ شبکه، flood و بقیه‌ی BadRequestها ربطی به عکس ندارن.
+    خروجی: آیا عکس پاک شد."""
+    from telegram.error import BadRequest
+
+    if not isinstance(error, BadRequest):
+        return False
+    message = error.message.lower()
+    if not any(marker in message for marker in _INVALID_FILE_ID_MARKERS):
+        return False
+    await clear_photo_file_id(user_id)
+    return True
 
 
 async def clear_photo_file_id(user_id: int) -> None:

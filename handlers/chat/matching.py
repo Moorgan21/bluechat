@@ -36,6 +36,7 @@ from db import (
     get_or_create_user,
     increment_total_chats,
     is_user_banned,
+    is_user_underage,
     refund_coins,
 )
 from keyboards import (
@@ -78,7 +79,7 @@ async def try_match(user_id: int, context: ContextTypes.DEFAULT_TYPE, desired_ge
         entered, partner_id = await rc.atomic_match_or_enqueue(user_id, desired_gender, excluded)
         if not entered or partner_id is None or partner_id == rc.ALREADY_PAIRED:
             break
-        if not await is_user_banned(partner_id):
+        if not await is_user_banned(partner_id) and not await is_user_underage(partner_id):
             break
         await rc.unpair(user_id)
         # کاربرِ بن‌شده‌ی مانده در صف: از صف درآمده، پس نادیده‌اش بگیر و دوباره بگرد
@@ -146,7 +147,6 @@ async def try_match(user_id: int, context: ContextTypes.DEFAULT_TYPE, desired_ge
     for uid in (user_id, partner_id):
         await context.bot.send_message(uid, text, reply_markup=in_chat_reply_keyboard())
     metrics.chats_started.inc()
-    metrics.active_chats.inc()
     return True
 
 

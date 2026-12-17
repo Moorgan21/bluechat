@@ -146,9 +146,9 @@ async def show_public_profile_by_code(update: Update, context: ContextTypes.DEFA
                 update.effective_chat.id, target.photo_file_id, caption=text,
                 reply_markup=keyboard, parse_mode="HTML",
             )
-        except TelegramError:
-            from db import clear_photo_file_id
-            await clear_photo_file_id(target.id)
+        except TelegramError as e:
+            from db import clear_photo_if_invalid
+            await clear_photo_if_invalid(target.id, e)
             await update.message.reply_text(text, reply_markup=keyboard, parse_mode="HTML")
     else:
         await update.message.reply_text(text, reply_markup=keyboard, parse_mode="HTML")
@@ -327,9 +327,9 @@ async def handle_view_chat_request(update: Update, context: ContextTypes.DEFAULT
                 chat_id, requester.photo_file_id, caption=text,
                 reply_markup=keyboard, parse_mode="HTML",
             )
-        except TelegramError:
-            from db import clear_photo_file_id
-            await clear_photo_file_id(requester.id)
+        except TelegramError as e:
+            from db import clear_photo_if_invalid
+            await clear_photo_if_invalid(requester.id, e)
             await context.bot.send_message(chat_id, text, reply_markup=keyboard, parse_mode="HTML")
     else:
         await context.bot.send_message(chat_id, text, reply_markup=keyboard, parse_mode="HTML")

@@ -131,6 +131,11 @@ async def relay_room_edit(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await rc.clear_active_room(user_id)
         return
 
+    # ویرایش هم مثلِ پیامِ تازه متن به بقیه می‌رسونه، پس همون شرط‌های
+    # relay_room_message رو داره: اتاق باز و فرستنده هنوز عضو.
+    if room.status != RoomStatus.open or user_id not in await get_room_member_ids(room_id):
+        return
+
     origin = await rc.get_room_msg_origin(room_id, user_id, msg.message_id)
     if origin != (user_id, msg.message_id):
         return  # فقط پیامِ اصلیِ خودش قابلِ ویرایشه

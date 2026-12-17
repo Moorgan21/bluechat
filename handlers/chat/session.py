@@ -48,7 +48,6 @@ async def _end_session_record(session_id: int | None, ended_by: int) -> int | No
             chat_session.ended_by = ended_by
             await session.commit()
     metrics.chats_ended.inc()
-    metrics.active_chats.dec()
     return session_id
 
 

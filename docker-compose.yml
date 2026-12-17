@@ -21,7 +21,15 @@ services:
       BOT_TOKEN: ${BOT_TOKEN}
       BOT_USERNAME: ${BOT_USERNAME}
       GEMINI_API_KEY: ${GEMINI_API_KEY}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
       GEMINI_RPM: ${GEMINI_RPM:-100}
+      SPAM_MSG_LIMIT: ${SPAM_MSG_LIMIT:-12}
+      SPAM_MSG_WINDOW: ${SPAM_MSG_WINDOW:-5}
+      SPAM_FLOOD_LIMIT: ${SPAM_FLOOD_LIMIT:-30}
+      SPAM_FLOOD_WINDOW: ${SPAM_FLOOD_WINDOW:-30}
+      SPAM_CMD_LIMIT: ${SPAM_CMD_LIMIT:-8}
+      SPAM_CMD_WINDOW: ${SPAM_CMD_WINDOW:-10}
+      SPAM_BLOCK_DURATION: ${SPAM_BLOCK_DURATION:-60}
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY}
       DATABASE_URL: postgresql+asyncpg://bluechat:bluechat@postgres:5432/bluechat
       READ_DATABASE_URL: ${READ_DATABASE_URL:-}
@@ -45,6 +53,7 @@ services:
     environment:
       BOT_TOKEN: ${BOT_TOKEN}
       GEMINI_API_KEY: ${GEMINI_API_KEY}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
       GEMINI_RPM: ${GEMINI_RPM:-100}
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY}
       DATABASE_URL: postgresql+asyncpg://bluechat:bluechat@postgres:5432/bluechat

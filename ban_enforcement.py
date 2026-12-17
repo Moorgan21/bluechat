@@ -29,7 +29,7 @@ from telegram import Bot
 from telegram.error import TelegramError
 
 import redis_client as rc
-from db import ChatSession, async_session, remove_banned_user_from_room
+from db import ChatRoom, ChatSession, RoomStatus, User, async_session, remove_banned_user_from_room
 from keyboards import main_reply_keyboard
 
 logger = logging.getLogger(__name__)
@@ -44,6 +44,21 @@ async def enforce_ban(bot: Bot, user_id: int) -> None:
     await _remove_from_room(bot, user_id)
 
 
+async def enforce_min_age(bot: Bot, user_id: int) -> None:
+    """کاربری که سنِ ثبت‌شده‌ش از حداقل کمتره رو از صف، چتِ ۱به۱ و اتاق
+    بیرون میاره. پیام به بقیه عمداً دلیل (سن) رو نمی‌گه. تکرارش بی‌ضرره."""
+    await _leave_queues(user_id)
+    await _close_active_1to1_chat(bot, user_id, "ℹ️ این گفتگو به‌صورتِ خودکار توسطِ سیستم بسته شد.")
+
+    async with async_session() as session:
+        user = await session.get(User, user_id)
+        room = await session.get(ChatRoom, user.active_room_id) if user and user.active_room_id else None
+    # owner بعد از بسته‌شدنِ اتاق عضوش می‌مونه؛ دوباره به اعضا پیام نده
+    if room is None or (room.owner_id == user_id and room.status != RoomStatus.open):
+        return
+    await _remove_from_room(bot, user_id, neutral=True)
+
+
 async def _leave_queues(user_id: int) -> None:
     """کاربرِ بن‌شده نباید توی صفِ ۱به۱ یا صفِ عضویتِ اتاق بمونه، وگرنه
     ممکنه به یه نفرِ دیگه وصل بشه."""
@@ -54,7 +69,9 @@ async def _leave_queues(user_id: int) -> None:
         await rc.dequeue_room_join(user_id, desired)
 
 
-async def _close_active_1to1_chat(bot: Bot, user_id: int) -> None:
+async def _close_active_1to1_chat(
+    bot: Bot, user_id: int, text: str = "🚫 طرفِ مقابل توسطِ سیستم بن شد و چت به‌صورتِ خودکار بسته شد."
+) -> None:
     ended = await rc.end_chat(user_id)
     if ended is None:
         return
@@ -71,14 +88,14 @@ async def _close_active_1to1_chat(bot: Bot, user_id: int) -> None:
     try:
         await bot.send_message(
             partner_id,
-            "🚫 طرفِ مقابل توسطِ سیستم بن شد و چت به‌صورتِ خودکار بسته شد.",
+            text,
             reply_markup=main_reply_keyboard(),
         )
     except TelegramError:
         logger.warning("امکانِ اطلاع‌رسانیِ پایانِ چت به partner_id=%s وجود نداشت.", partner_id)
 
 
-async def _remove_from_room(bot: Bot, user_id: int) -> None:
+async def _remove_from_room(bot: Bot, user_id: int, neutral: bool = False) -> None:
     result = await remove_banned_user_from_room(user_id)
     if result is None:
         return
@@ -87,7 +104,12 @@ async def _remove_from_room(bot: Bot, user_id: int) -> None:
     outcome = result["outcome"]
     remaining_member_ids = result["remaining_member_ids"]
 
-    if outcome == "owner_banned":
+    if neutral:
+        text = (
+            "ℹ️ یه عضو توسطِ سیستم از اتاق خارج شد."
+            if outcome == "member_banned" else "ℹ️ این اتاق توسطِ سیستم بسته شد."
+        )
+    elif outcome == "owner_banned":
         text = "🚫 سازنده‌ی این اتاق توسطِ سیستم بن شد و اتاق بسته شد."
     elif outcome == "member_banned_last":
         text = "🚫 یه عضو توسطِ سیستم بن شد؛ چون آخرین عضوِ اتاق بود، اتاق بسته شد."
