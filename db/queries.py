@@ -24,7 +24,7 @@ from datetime import datetime, timedelta
 from typing import Awaitable, Callable
 
 from geoalchemy2.functions import ST_MakePoint, ST_SetSRID
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .connections import async_session
@@ -479,38 +479,49 @@ async def apply_profile_verdict(
         return output
 
 
+async def _add_coins(session: AsyncSession, user_id: int, amount: int) -> int | None:
+    result = await session.execute(
+        update(User).where(User.id == user_id).values(coins=User.coins + amount).returning(User.coins)
+    )
+    return result.scalar_one_or_none()
+
+
 async def deduct_coins(user_id: int, amount: int, reason: str) -> int | None:
     """سکه کسر می‌کنه. خروجی: موجودی جدید یا None اگه سکه کافی نباشه."""
     async with async_session() as session:
-        user = await session.get(User, user_id)
-        if user is None or user.coins < amount:
+        # چکِ موجودی و کسر توی یه UPDATE، تا دو کسرِ هم‌زمان هر دو موجودیِ قبلی رو نبینن
+        result = await session.execute(
+            update(User)
+            .where(User.id == user_id, User.coins >= amount)
+            .values(coins=User.coins - amount)
+            .returning(User.coins)
+        )
+        balance = result.scalar_one_or_none()
+        if balance is None:
             return None
-        user.coins -= amount
         session.add(CoinTransaction(user_id=user_id, amount=-amount, reason=reason))
         await session.commit()
-        return user.coins
+        return balance
 
 
 async def refund_coins(user_id: int, amount: int, reason: str) -> int | None:
     """سکه برمی‌گردونه. خروجی: موجودی جدید یا None اگه کاربر پیدا نشد."""
     async with async_session() as session:
-        user = await session.get(User, user_id)
-        if user is None:
+        balance = await _add_coins(session, user_id, amount)
+        if balance is None:
             return None
-        user.coins += amount
         session.add(CoinTransaction(user_id=user_id, amount=amount, reason=reason))
         await session.commit()
-        return user.coins
+        return balance
 
 
 async def grant_report_reward(reporter_id: int, amount: int, report_id: int | None = None) -> int | None:
     """به گزارش‌دهنده‌ای که گزارشش توسط AI تاییدِ صحت شده، سکه پاداش
     می‌ده. خروجی: موجودیِ جدیدِ سکه (یا None اگه کاربر پیدا نشد)."""
     async with async_session() as session:
-        user = await session.get(User, reporter_id)
-        if user is None:
+        balance = await _add_coins(session, reporter_id, amount)
+        if balance is None:
             return None
-        user.coins += amount
         session.add(
             CoinTransaction(
                 user_id=reporter_id,
@@ -519,7 +530,7 @@ async def grant_report_reward(reporter_id: int, amount: int, report_id: int | No
             )
         )
         await session.commit()
-        return user.coins
+        return balance
 
 
 async def grant_referral_bonus(inviter_id: int, invitee_id: int) -> int | None:

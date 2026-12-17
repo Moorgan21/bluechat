@@ -191,9 +191,20 @@ async def relay_edit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if partner_id is None:
         return
 
-    partner_msg_id = await _linked_in_current_chat(user_id, msg.message_id, partner_id)
-    if partner_msg_id is None:
+    linked = await rc.get_linked_message_session(user_id, msg.message_id)
+    if linked is None or linked[0] != partner_id:
         return
+    partner_msg_id = linked[1]
+    session_id = await rc.get_session_id(user_id)
+    # پیامِ یه سشنِ قبلی (حتی با همین آدم) بعد از پایانش نباید عوض بشه
+    if linked[2] is not None and session_id is not None and linked[2] != session_id:
+        return
+
+    # قبل از رسوندن به طرفِ مقابل ثبت می‌شه و نسخه‌های قبلی هم می‌مونن؛
+    # وگرنه می‌شد «سلام» فرستاد، به توهین ویرایشش کرد و قاضی فقط «سلام»
+    # رو می‌دید. اگه ثبت شکست بخوره، ویرایش هم رله نمی‌شه.
+    if session_id is not None:
+        await store_chat_message(session_id, user_id, msg.text, "edited_text")
 
     from datetime import datetime, timezone, timedelta
     edit_time = datetime.now(tz=timezone(timedelta(hours=3, minutes=30)))

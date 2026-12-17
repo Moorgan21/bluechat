@@ -441,7 +441,17 @@ async def media_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 async def edited_message_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """چتِ ۱به۱ و اتاق mutually exclusive‌ن، پس صدا زدنِ هر دو امنه؛
     هرکدوم اگه precondition خودش (partner/active_room) برقرار نباشه،
-    خودش زود return می‌کنه."""
+    خودش زود return می‌کنه. ویرایش هم به بقیه پیام می‌رسونه، پس از همون
+    ضداسپمِ پیامِ تازه رد می‌شه."""
+    user_id = update.effective_user.id
+    _spam = await spam_guard.check_message(user_id)
+    if _spam == spam_guard.SpamResult.ALREADY_BLOCKED:
+        return
+    if _spam == spam_guard.SpamResult.JUST_BLOCKED:
+        secs = await spam_guard.remaining_block(user_id)
+        await update.edited_message.reply_text(f"⚠️ خیلی سریع پیام ویرایش می‌کنی! {secs} ثانیه صبر کن.")
+        return
+
     await chat.relay_edit(update, context)
     await chatroom.relay_room_edit(update, context)
 
@@ -735,7 +745,7 @@ def main() -> None:
     # می‌قاپه) باشه، وگرنه filters.ALL همیشه اول match می‌کنه و
     # reject_spam_blocked_commands هیچ‌وقت اجرا نمی‌شه.
     app.add_handler(
-        MessageHandler(filters.UpdateType.MESSAGE & filters.COMMAND, reject_spam_blocked_commands), group=-2
+        MessageHandler(filters.UpdateType.MESSAGES & filters.COMMAND, reject_spam_blocked_commands), group=-2
     )
 
     # گروهِ جدا (قبل از گیت‌ها و خودِ کامندها): کامند state نوشتنِ
