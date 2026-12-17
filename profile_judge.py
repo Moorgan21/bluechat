@@ -29,6 +29,7 @@ dismissed یعنی گزارش الکی بوده و این‌بار گزارش‌
 بن، نه اخطار، نه پاداش.
 """
 
+import os
 import json
 import logging
 

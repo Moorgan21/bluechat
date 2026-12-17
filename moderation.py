@@ -29,6 +29,7 @@ safe/unsafe و دلیل می‌خوایم. اگه ارزیابی به هر دل�
 بررسی‌نشده نباید منتشر بشه.
 """
 
+import os
 import json
 import logging
 
