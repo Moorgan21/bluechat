@@ -53,6 +53,7 @@ import redis_client as rc
 import metrics
 import spam_guard
 from db import init_db, get_or_create_user, async_session, is_sender_blocked, is_user_banned, refund_coins
+from handlers import pending
 from handlers import anon_note, chat, chatroom, coins, menu, nearby, profile, public_profile, report, search, settings
 
 logging.basicConfig(
@@ -163,6 +164,7 @@ async def _handle_direct_link(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     context.user_data["awaiting_note_target"] = target_id
+    await pending.remember(context, requester_id)
     from keyboards import cancel_keyboard
 
     await update.message.reply_text(
@@ -260,6 +262,11 @@ async def reject_spam_blocked_commands(update: Update, context: ContextTypes.DEF
         raise ApplicationHandlerStop
 
 
+async def clear_pending_on_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user:
+        await pending.clear(context, update.effective_user.id)
+
+
 async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     text = update.message.text or ""
     user_id = update.effective_user.id
@@ -271,6 +278,13 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if _spam == spam_guard.SpamResult.JUST_BLOCKED:
         secs = await spam_guard.remaining_block(user_id)
         await update.message.reply_text(f"⚠️ خیلی سریع پیام می‌فرستی! {secs} ثانیه صبر کن.")
+        return
+
+    # زدنِ دکمه‌ی منو یعنی کاربر از نوشتنِ پیام منصرف شده
+    if text in REPLY_KEYBOARD_ROUTES or text in IN_CHAT_KEYBOARD_ROUTES or text in IN_ROOM_KEYBOARD_ROUTES:
+        await pending.clear(context, user_id)
+    elif await pending.drop_if_stale(context, user_id):
+        await update.message.reply_text(pending.CANCELLED_TEXT)
         return
 
     # اول onboarding (تکمیل اجباری پروفایل) چون همه‌چیز دیگه باید صبر کنه
@@ -372,6 +386,10 @@ async def media_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await update.message.reply_text(f"⚠️ خیلی سریع پیام می‌فرستی! {secs} ثانیه صبر کن.")
         return
 
+    if await pending.drop_if_stale(context, user_id):
+        await update.message.reply_text(pending.CANCELLED_TEXT)
+        return
+
     direct_target_id = context.user_data.pop("awaiting_direct_msg_target", None)
     if direct_target_id is not None:
         try:
@@ -425,6 +443,9 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             secs = await spam_guard.remaining_block(update.effective_user.id)
             await update.callback_query.answer(f"⚠️ خیلی سریع! {secs} ثانیه صبر کن.", show_alert=True)
             return
+        # هر دکمه‌ای یعنی کاربر رفته سراغِ کارِ دیگه؛ اگه خودِ دکمه state
+        # تازه‌ای بخواد، هندلرش دوباره می‌سازه.
+        await pending.clear(context, update.effective_user.id)
 
     if data.startswith("delhist:"):
         await chat.handle_delete_history_callback(update, context)
@@ -662,6 +683,12 @@ def main() -> None:
     # reject_spam_blocked_commands هیچ‌وقت اجرا نمی‌شه.
     app.add_handler(
         MessageHandler(filters.UpdateType.MESSAGE & filters.COMMAND, reject_spam_blocked_commands), group=-2
+    )
+
+    # گروهِ جدا (قبل از گیت‌ها و خودِ کامندها): کامند state نوشتنِ
+    # پیام رو لغو می‌کنه. /start direct_... بعدش خودش دوباره می‌سازه.
+    app.add_handler(
+        MessageHandler(filters.UpdateType.MESSAGE & filters.COMMAND, clear_pending_on_command), group=-3
     )
 
     # گروهِ -1: قبل از هر چیزِ دیگه‌ای اجرا می‌شه (کامندها/پیام‌ها/

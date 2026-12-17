@@ -33,6 +33,19 @@ from keyboards import main_reply_keyboard
 logger = logging.getLogger(__name__)
 
 
+OLD_CHAT_TEXT = "این پیام مالِ یه گفتگوی قبلیه."
+
+
+async def _linked_in_current_chat(user_id: int, message_id: int, partner_id: int) -> int | None:
+    """message_idِ معادل رو فقط وقتی برمی‌گردونه که لینک مالِ همین طرفِ
+    فعلی باشه. لینک‌ها ۴۸ ساعت می‌مونن، پس پیامِ یه چتِ قبلی نباید روی
+    طرفِ جدید اعمال بشه."""
+    linked = await rc.get_linked_message(user_id, message_id)
+    if linked is None or linked[0] != partner_id:
+        return None
+    return linked[1]
+
+
 async def relay_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = update.effective_user.id
     partner_id = await rc.get_partner(user_id)
@@ -54,8 +67,10 @@ async def relay_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         replied_mid = msg.reply_to_message.message_id
         if await rc.is_own_message(user_id, replied_mid):
             linked = await rc.get_linked_message(user_id, replied_mid)
-            if linked:
-                _, partner_msg_id = linked
+            if linked and linked[0] != partner_id:
+                await update.message.reply_text(OLD_CHAT_TEXT)
+            elif linked:
+                partner_msg_id = linked[1]
                 try:
                     await context.bot.delete_message(partner_id, partner_msg_id)
                 except TelegramError:
@@ -82,6 +97,12 @@ async def relay_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if msg.text and msg.text.strip().lower() in ("گزارش", "report") and msg.reply_to_message:
         from handlers.report import handle_message_report_reply
 
+        replied_mid = msg.reply_to_message.message_id
+        if not await rc.is_own_message(user_id, replied_mid):
+            if await _linked_in_current_chat(user_id, replied_mid, partner_id) is None:
+                await update.message.reply_text("فقط پیام‌های طرفِ فعلیِ گفتگو رو می‌شه گزارش داد.")
+                return
+
         await handle_message_report_reply(update, context, partner_id, msg.reply_to_message)
         return
 
@@ -90,9 +111,8 @@ async def relay_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     # اگه کاربر به پیامی ریپلای کرده، ID معادل اون پیام در چت پارتنر رو پیدا می‌کنیم
     reply_params = None
     if msg.reply_to_message:
-        linked = await rc.get_linked_message(user_id, msg.reply_to_message.message_id)
-        if linked is not None:
-            _, partner_msg_id = linked
+        partner_msg_id = await _linked_in_current_chat(user_id, msg.reply_to_message.message_id, partner_id)
+        if partner_msg_id is not None:
             reply_params = ReplyParameters(message_id=partner_msg_id)
 
     secure = await rc.is_secure_chat(user_id)
@@ -163,11 +183,9 @@ async def relay_edit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if partner_id is None:
         return
 
-    linked = await rc.get_linked_message(user_id, msg.message_id)
-    if linked is None:
+    partner_msg_id = await _linked_in_current_chat(user_id, msg.message_id, partner_id)
+    if partner_msg_id is None:
         return
-
-    _, partner_msg_id = linked
 
     from datetime import datetime, timezone, timedelta
     edit_time = datetime.now(tz=timezone(timedelta(hours=3, minutes=30)))

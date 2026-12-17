@@ -22,6 +22,7 @@ from telegram.error import TelegramError
 from telegram.ext import ContextTypes
 
 import redis_client as rc
+from handlers import pending
 from db import block_sender, get_user_by_referral_code, is_sender_blocked
 from keyboards import note_reply_keyboard
 
@@ -179,6 +180,7 @@ async def handle_direct_msg_button(update: Update, context: ContextTypes.DEFAULT
         return
 
     context.user_data["awaiting_direct_msg_target"] = target_id
+    await pending.remember(context, sender_id)
     from keyboards import cancel_keyboard
     await query.message.reply_text(
         "✍️ پیامت رو بنویس (متن، عکس، ویس و ...) — شناسه‌ی عمومیت برای مقصد نمایش داده می‌شه:",
@@ -210,6 +212,7 @@ async def handle_reply_button(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     await rc.set_awaiting_reply(owner_id, note_id)
+    await pending.remember(context, owner_id)
 
     cancel_keyboard = InlineKeyboardMarkup(
         [[InlineKeyboardButton("❌ لغو پاسخ", callback_data="notereplycancel")]]

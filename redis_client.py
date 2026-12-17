@@ -577,6 +577,10 @@ async def pop_awaiting_reply(owner_id: int) -> Optional[str]:
     return note_id
 
 
+async def has_awaiting_reply(owner_id: int) -> bool:
+    return bool(await r.exists(KEY_AWAITING_REPLY.format(owner_id=owner_id)))
+
+
 async def clear_awaiting_reply(owner_id: int) -> None:
     await r.delete(KEY_AWAITING_REPLY.format(owner_id=owner_id))
 

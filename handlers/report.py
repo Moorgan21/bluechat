@@ -39,11 +39,13 @@ from telegram.error import TelegramError
 from telegram.ext import ContextTypes
 
 import redis_client as rc
-from db import Report, ReportReason, async_session
+from db import ReportReason, create_chat_report, has_chat_report
 from keyboards import message_report_reason_keyboard, report_reason_keyboard
 from verdict_notify import notify_chat_verdict, notify_profile_verdict
 
 logger = logging.getLogger(__name__)
+
+ALREADY_REPORTED_TEXT = "ℹ️ این گفتگو رو قبلاً گزارش دادی."
 
 
 async def handle_message_report_reply(
@@ -83,7 +85,7 @@ async def message_report_reason_callback(update: Update, context: ContextTypes.D
     # format: msgreport:reason:<code>:<token>
     _, _, reason_code, token = query.data.split(":")
     report_context = await rc.pop_message_report_context(token)
-    if report_context is None:
+    if report_context is None or report_context["reporter_id"] != query.from_user.id:
         await query.edit_message_text("⚠️ این درخواستِ گزارش دیگه معتبر نیست (منقضی شده).")
         return
 
@@ -92,17 +94,10 @@ async def message_report_reason_callback(update: Update, context: ContextTypes.D
     session_id = report_context["session_id"]
     message_excerpt = report_context["message_excerpt"]
 
-    async with async_session() as session:
-        report = Report(
-            session_id=session_id,
-            reporter_id=reporter_id,
-            reported_id=reported_id,
-            reason=ReportReason(reason_code),
-        )
-        session.add(report)
-        await session.commit()
-        await session.refresh(report)
-        report_id = report.id
+    report_id = await create_chat_report(reporter_id, reported_id, session_id, ReportReason(reason_code))
+    if report_id is None:
+        await query.edit_message_text(ALREADY_REPORTED_TEXT)
+        return
 
     await query.edit_message_text(
         "✅ گزارشِ این پیام ثبت شد و در حال بررسی توسطِ سیستمِ قضاوتِ ماست... ⏳"
@@ -160,6 +155,10 @@ async def start_report_after_chat(update: Update, context: ContextTypes.DEFAULT_
         await query.message.reply_text("ℹ️ این گفتگو هیچ پیامی نداشت؛ چیزی برای گزارش‌دادن وجود نداره.")
         return
 
+    if session_id is not None and await has_chat_report(reporter_id, session_id):
+        await query.message.reply_text(ALREADY_REPORTED_TEXT)
+        return
+
     keyboard = report_reason_keyboard(chat_ref_token)
     await query.message.reply_text("دلیل گزارش رو انتخاب کن:", reply_markup=keyboard)
 
@@ -181,17 +180,10 @@ async def report_reason_callback(update: Update, context: ContextTypes.DEFAULT_T
         return
     reported_id, session_id = target
 
-    async with async_session() as session:
-        report = Report(
-            session_id=session_id,
-            reporter_id=reporter_id,
-            reported_id=reported_id,
-            reason=ReportReason(reason_code),
-        )
-        session.add(report)
-        await session.commit()
-        await session.refresh(report)
-        report_id = report.id
+    report_id = await create_chat_report(reporter_id, reported_id, session_id, ReportReason(reason_code))
+    if report_id is None:
+        await query.edit_message_text(ALREADY_REPORTED_TEXT)
+        return
 
     await query.edit_message_text(
         "✅ گزارش شما ثبت شد و در حال بررسی توسطِ سیستمِ قضاوتِ ماست... ⏳"
@@ -215,7 +207,7 @@ async def handle_profile_report(update: Update, context: ContextTypes.DEFAULT_TY
     اگه واقعاً محتوای نامناسب داشت، کاربر بلافاصله بلاک و گزارش‌دهنده
     ۵ سکه پاداش می‌گیره؛ اگه گزارش اشتباه بود، گزارش‌دهنده یک اخطار
     می‌گیره."""
-    from db import ProfileReport, get_user_by_referral_code, get_user_profile_snapshot
+    from db import create_profile_report, get_user_by_referral_code, get_user_profile_snapshot
     from profile_judge import judge_profile_report
 
     query = update.callback_query
@@ -237,12 +229,10 @@ async def handle_profile_report(update: Update, context: ContextTypes.DEFAULT_TY
         await query.message.reply_text("پروفایلِ این کاربر در دسترس نیست.")
         return
 
-    async with async_session() as session:
-        profile_report = ProfileReport(reporter_id=reporter_id, reported_id=reported_id)
-        session.add(profile_report)
-        await session.commit()
-        await session.refresh(profile_report)
-        profile_report_id = profile_report.id
+    profile_report_id = await create_profile_report(reporter_id, reported_id)
+    if profile_report_id is None:
+        await query.message.reply_text("ℹ️ این پروفایل قبلاً گزارش یا رسیدگی شده. فعلاً نمی‌شه دوباره گزارشش داد.")
+        return
 
     await query.message.reply_text("🚩 گزارشِ پروفایل ثبت شد و در حال بررسی توسطِ سیستمِ قضاوتِ ماست... ⏳")
 

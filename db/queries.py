@@ -20,7 +20,7 @@ get_or_create_user که برای استفاده‌ی مشترک بینِ چند 
 تراکنش، session رو از بیرون می‌گیره.
 """
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Awaitable, Callable
 
 from geoalchemy2.functions import ST_MakePoint, ST_SetSRID
@@ -39,6 +39,7 @@ from .models import (
     ReactionLog,
     ReactionTag,
     Report,
+    ReportReason,
     ReportVerdict,
     RoomGenderPref,
     RoomStatus,
@@ -256,6 +257,59 @@ async def update_report_verdict(report_id: int, verdict: "ReportVerdict", verdic
             report.verdict_reason = verdict_reason
             report.verdict_at = datetime.utcnow()
             await session.commit()
+
+
+async def has_chat_report(reporter_id: int, session_id: int) -> bool:
+    async with async_session() as session:
+        result = await session.execute(
+            select(Report.id).where(Report.reporter_id == reporter_id, Report.session_id == session_id).limit(1)
+        )
+        return result.scalar_one_or_none() is not None
+
+
+async def create_chat_report(
+    reporter_id: int, reported_id: int, session_id: int | None, reason: ReportReason
+) -> int | None:
+    """هر کاربر برای هر گفتگو فقط یه گزارش داره (چه تک‌پیام چه کلِ
+    گفتگو)، وگرنه از یه چت می‌شه چند اخطار و چند پاداش گرفت. None یعنی
+    قبلاً ثبت شده. قفلِ ردیفِ گزارش‌دهنده جلوی ثبتِ هم‌زمان رو می‌گیره."""
+    async with async_session() as session, session.begin():
+        await session.get(User, reporter_id, with_for_update=True)
+        if session_id is not None:
+            result = await session.execute(
+                select(Report.id).where(Report.reporter_id == reporter_id, Report.session_id == session_id).limit(1)
+            )
+            if result.scalar_one_or_none() is not None:
+                return None
+        report = Report(session_id=session_id, reporter_id=reporter_id, reported_id=reported_id, reason=reason)
+        session.add(report)
+        await session.flush()
+        return report.id
+
+
+async def create_profile_report(reporter_id: int, reported_id: int) -> int | None:
+    """None یعنی نباید گزارشِ تازه ثبت بشه: کاربر از قبل بن شده، یا همین
+    گزارش‌دهنده توی ۲۴ ساعتِ گذشته همین پروفایل رو گزارش داده."""
+    async with async_session() as session, session.begin():
+        await session.get(User, reporter_id, with_for_update=True)
+        reported = await session.get(User, reported_id)
+        if reported is None or reported.is_banned:
+            return None
+        result = await session.execute(
+            select(ProfileReport.id)
+            .where(
+                ProfileReport.reporter_id == reporter_id,
+                ProfileReport.reported_id == reported_id,
+                ProfileReport.created_at > func.now() - timedelta(hours=24),
+            )
+            .limit(1)
+        )
+        if result.scalar_one_or_none() is not None:
+            return None
+        report = ProfileReport(reporter_id=reporter_id, reported_id=reported_id)
+        session.add(report)
+        await session.flush()
+        return report.id
 
 
 async def is_report_decided(report_id: int) -> bool:

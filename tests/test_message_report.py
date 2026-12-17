@@ -73,6 +73,7 @@ async def test_reply_report_on_partner_message_shows_reason_keyboard(make_user):
     b = await make_user()
     await rc.set_partner(a.id, b.id)
     # علامت‌گذاری نشده به‌عنوانِ پیامِ a، پس یعنی پیامِ رله‌شده‌ی partner است
+    await rc.link_messages(b.id, 41, a.id, 42)
 
     update = _make_reply_update(a.id, "گزارش", 42)
     await chat_relay.relay_message(update, _make_context())
