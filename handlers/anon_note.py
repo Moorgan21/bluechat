@@ -22,7 +22,7 @@ from telegram.error import TelegramError
 from telegram.ext import ContextTypes
 
 import redis_client as rc
-from db import is_sender_blocked, block_sender
+from db import block_sender, get_user_by_referral_code, is_sender_blocked
 from keyboards import note_reply_keyboard
 
 logger = logging.getLogger(__name__)
@@ -127,12 +127,14 @@ async def handle_view_note(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     except TelegramError:
         pass
 
+    block_ref = await rc.create_callback_ref({"owner": owner_id, "sender": sender_id}, rc.TTL_BLOCK_REF)
+
     try:
         await context.bot.copy_message(
             chat_id=owner_id,
             from_chat_id=source_chat_id,
             message_id=source_message_id,
-            reply_markup=note_reply_keyboard(note_id, sender_id),
+            reply_markup=note_reply_keyboard(note_id, block_ref),
         )
     except TelegramError:
         logger.exception("خطا در کپی پیام دایرکت به owner_id=%s", owner_id)
@@ -154,8 +156,12 @@ async def handle_direct_msg_button(update: Update, context: ContextTypes.DEFAULT
     query = update.callback_query
     await query.answer()
 
-    target_id = int(query.data.split(":", 1)[1])
     sender_id = query.from_user.id
+    target = await get_user_by_referral_code(query.data.split(":", 1)[1])
+    if target is None:
+        await query.message.reply_text("⚠️ این دکمه دیگه معتبر نیست؛ پروفایل رو دوباره باز کن.")
+        return
+    target_id = target.id
 
     if target_id == sender_id:
         await query.message.reply_text("نمی‌تونی برای خودت پیام دایرکت بفرستی 🙂")
@@ -232,8 +238,12 @@ async def handle_block_button(update: Update, context: ContextTypes.DEFAULT_TYPE
     query = update.callback_query
     await query.answer()
 
-    sender_id = int(query.data.split(":", 1)[1])
     owner_id = query.from_user.id
+    ref = await rc.get_callback_ref(query.data.split(":", 1)[1])
+    if ref is None or ref["owner"] != owner_id:
+        await query.message.reply_text("⚠️ این دکمه دیگه معتبر نیست.")
+        return
+    sender_id = ref["sender"]
 
     await block_sender(owner_id, sender_id)
     await query.message.reply_text(

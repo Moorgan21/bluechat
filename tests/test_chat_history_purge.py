@@ -42,6 +42,10 @@ def _make_context():
     return context
 
 
+async def _make_chat_ref(user_a: int, user_b: int, session_id: int) -> str:
+    return await rc.create_callback_ref({"users": [user_a, user_b], "session_id": session_id}, rc.TTL_CHAT_REF)
+
+
 def _make_callback_update(user_id: int, data: str):
     update = MagicMock()
     update.callback_query.from_user.id = user_id
@@ -98,7 +102,7 @@ async def test_delete_history_button_expired_after_window_closes(make_user):
     # start_pending_delete صدا زده نشده => کلیدِ active اصلاً وجود نداره،
     # دقیقاً معادلِ حالتی که مهلتِ ۲دقیقه‌ای گذشته.
 
-    update = _make_callback_update(a.id, f"delhist:{a.id}:{b.id}:{session_id}")
+    update = _make_callback_update(a.id, f"delhist:{await _make_chat_ref(a.id, b.id, session_id)}")
     await chat_extras.handle_delete_history_callback(update, _make_context())
 
     text = update.callback_query.edit_message_text.await_args.args[0]
@@ -112,7 +116,7 @@ async def test_report_after_chat_expired_after_window_closes(make_user):
     b = await make_user()
     session_id = await _make_session(a.id, b.id)
 
-    update = _make_callback_update(a.id, f"reportsession:{b.id}:{session_id}")
+    update = _make_callback_update(a.id, f"reportsession:{await _make_chat_ref(a.id, b.id, session_id)}")
     update.callback_query.message.reply_text = AsyncMock()
     await report.start_report_after_chat(update, _make_context())
 
@@ -129,7 +133,7 @@ async def test_report_after_chat_allowed_within_window(make_user):
     await rc.start_pending_delete(a.id, b.id, session_id)
     await rc.record_message(a.id, 1, session_id)  # این گفتگو پیام داشته، پس گزارش‌دادن معنی داره
 
-    update = _make_callback_update(a.id, f"reportsession:{b.id}:{session_id}")
+    update = _make_callback_update(a.id, f"reportsession:{await _make_chat_ref(a.id, b.id, session_id)}")
     update.callback_query.message.reply_text = AsyncMock()
     await report.start_report_after_chat(update, _make_context())
 
@@ -212,11 +216,11 @@ async def test_delete_history_callback_with_no_actual_messages_reports_nothing_f
     session_id = await _make_session(a.id, b.id)
     await rc.start_pending_delete(a.id, b.id, session_id)
 
-    update_a = _make_callback_update(a.id, f"delhist:{a.id}:{b.id}:{session_id}")
+    update_a = _make_callback_update(a.id, f"delhist:{await _make_chat_ref(a.id, b.id, session_id)}")
     await chat_extras.handle_delete_history_callback(update_a, _make_context())
 
     context_b = _make_context()
-    update_b = _make_callback_update(b.id, f"delhist:{a.id}:{b.id}:{session_id}")
+    update_b = _make_callback_update(b.id, f"delhist:{await _make_chat_ref(a.id, b.id, session_id)}")
     await chat_extras.handle_delete_history_callback(update_b, context_b)
 
     texts = [c.args[1] for c in context_b.bot.send_message.await_args_list]
@@ -232,7 +236,7 @@ async def test_report_after_chat_with_no_history_reports_nothing_to_report(make_
     session_id = await _make_session(a.id, b.id)
     await rc.start_pending_delete(a.id, b.id, session_id)  # پنجره فعاله، ولی پیامی رد و بدل نشده
 
-    update = _make_callback_update(a.id, f"reportsession:{b.id}:{session_id}")
+    update = _make_callback_update(a.id, f"reportsession:{await _make_chat_ref(a.id, b.id, session_id)}")
     update.callback_query.message.reply_text = AsyncMock()
     await report.start_report_after_chat(update, _make_context())
 

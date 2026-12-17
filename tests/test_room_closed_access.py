@@ -380,7 +380,7 @@ async def test_chat_request_send_blocked_when_requester_in_room(make_user):
     target = await make_user(coins=10)
 
     query = MagicMock()
-    query.data = f"chatrequest:{target.id}"
+    query.data = f"chatreq:{target.referral_code}"
     query.from_user.id = member.id
     query.answer = AsyncMock()
     query.message = MagicMock()

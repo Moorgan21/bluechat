@@ -34,9 +34,9 @@ async def _cleanup_room(room_id: int) -> None:
         await session.commit()
 
 
-def _make_send_request_update(user_id: int, target_id: int):
+def _make_send_request_update(user_id: int, target_code: str):
     query = MagicMock()
-    query.data = f"chatreq:{target_id}"
+    query.data = f"chatreq:{target_code}"
     query.from_user.id = user_id
     query.answer = AsyncMock()
     query.message.reply_text = AsyncMock()
@@ -65,7 +65,7 @@ async def test_send_request_explicitly_mentions_five_minutes(make_user):
     requester = await make_user(coins=10)
     target = await make_user(coins=10)
 
-    update = _make_send_request_update(requester.id, target.id)
+    update = _make_send_request_update(requester.id, target.referral_code)
     context = MagicMock()
     context.bot.send_message = AsyncMock()
 
@@ -163,14 +163,14 @@ async def test_sixth_active_request_is_blocked(make_user):
     targets = [await make_user(coins=10) for _ in range(6)]
 
     for t in targets[:5]:
-        update = _make_send_request_update(requester.id, t.id)
+        update = _make_send_request_update(requester.id, t.referral_code)
         context = MagicMock()
         context.bot.send_message = AsyncMock()
         await public_profile.handle_chat_request_button(update, context)
 
     assert await rc.count_active_chat_requests(requester.id) == 5
 
-    sixth_update = _make_send_request_update(requester.id, targets[5].id)
+    sixth_update = _make_send_request_update(requester.id, targets[5].referral_code)
     context = MagicMock()
     context.bot.send_message = AsyncMock()
     await public_profile.handle_chat_request_button(sixth_update, context)
@@ -189,7 +189,7 @@ async def test_sending_allowed_again_after_one_active_request_resolves(make_user
     targets = [await make_user(coins=10) for _ in range(6)]
 
     for t in targets[:5]:
-        update = _make_send_request_update(requester.id, t.id)
+        update = _make_send_request_update(requester.id, t.referral_code)
         context = MagicMock()
         context.bot.send_message = AsyncMock()
         await public_profile.handle_chat_request_button(update, context)
@@ -200,7 +200,7 @@ async def test_sending_allowed_again_after_one_active_request_resolves(make_user
 
     assert await rc.count_active_chat_requests(requester.id) == 4
 
-    sixth_update = _make_send_request_update(requester.id, targets[5].id)
+    sixth_update = _make_send_request_update(requester.id, targets[5].referral_code)
     context = MagicMock()
     context.bot.send_message = AsyncMock()
     await public_profile.handle_chat_request_button(sixth_update, context)

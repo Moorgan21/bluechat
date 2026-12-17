@@ -25,8 +25,8 @@ def _button_texts(keyboard):
 
 
 async def test_public_profile_keyboard_toggles_block_button_label():
-    not_blocked = public_profile_keyboard(123, reactions_enabled=False, is_blocked=False)
-    blocked = public_profile_keyboard(123, reactions_enabled=False, is_blocked=True)
+    not_blocked = public_profile_keyboard("abc123", reactions_enabled=False, is_blocked=False)
+    blocked = public_profile_keyboard("abc123", reactions_enabled=False, is_blocked=True)
 
     not_blocked_texts = [b.text for row in not_blocked.inline_keyboard for b in row]
     blocked_texts = [b.text for row in blocked.inline_keyboard for b in row]
@@ -40,11 +40,11 @@ async def test_block_then_unblock_roundtrip(make_user):
     owner = await make_user()
     target = await make_user()
 
-    block_update = _make_callback_update(owner.id, f"pubblock:{target.id}")
+    block_update = _make_callback_update(owner.id, f"pubblock:{target.referral_code}")
     await public_profile.handle_public_block_button(block_update, MagicMock())
     assert await db.is_sender_blocked(owner.id, target.id) is True
 
-    unblock_update = _make_callback_update(owner.id, f"pubunblock:{target.id}")
+    unblock_update = _make_callback_update(owner.id, f"pubunblock:{target.referral_code}")
     await public_profile.handle_public_unblock_button(unblock_update, MagicMock())
     assert await db.is_sender_blocked(owner.id, target.id) is False
 
@@ -55,7 +55,7 @@ async def test_block_button_click_refreshes_keyboard_in_place(make_user):
     owner = await make_user()
     target = await make_user()
 
-    block_update = _make_callback_update(owner.id, f"pubblock:{target.id}")
+    block_update = _make_callback_update(owner.id, f"pubblock:{target.referral_code}")
     await public_profile.handle_public_block_button(block_update, MagicMock())
 
     block_update.callback_query.message.edit_reply_markup.assert_awaited_once()
@@ -63,7 +63,7 @@ async def test_block_button_click_refreshes_keyboard_in_place(make_user):
     assert "✅ آنبلاک" in _button_texts(new_keyboard)
     assert "🚫 بلاک" not in _button_texts(new_keyboard)
 
-    unblock_update = _make_callback_update(owner.id, f"pubunblock:{target.id}")
+    unblock_update = _make_callback_update(owner.id, f"pubunblock:{target.referral_code}")
     await public_profile.handle_public_unblock_button(unblock_update, MagicMock())
 
     unblock_update.callback_query.message.edit_reply_markup.assert_awaited_once()
@@ -78,7 +78,7 @@ async def test_chat_request_explicit_block_message_not_fake_success(make_user):
     await db.block_sender(target.id, requester.id)
 
     try:
-        update = _make_callback_update(requester.id, f"chatreq:{target.id}")
+        update = _make_callback_update(requester.id, f"chatreq:{target.referral_code}")
         await public_profile.handle_chat_request_button(update, MagicMock())
 
         text = update.callback_query.message.reply_text.await_args.args[0]
@@ -105,7 +105,7 @@ async def test_chat_request_block_takes_priority_over_silent(make_user):
     await db.set_silent_mode(target.id, True)
 
     try:
-        update = _make_callback_update(requester.id, f"chatreq:{target.id}")
+        update = _make_callback_update(requester.id, f"chatreq:{target.referral_code}")
         await public_profile.handle_chat_request_button(update, MagicMock())
 
         text = update.callback_query.message.reply_text.await_args.args[0]
@@ -120,7 +120,7 @@ async def test_chat_request_silent_message_when_not_blocked(make_user):
     target = await make_user(coins=10)
     await db.set_silent_mode(target.id, True)
 
-    update = _make_callback_update(requester.id, f"chatreq:{target.id}")
+    update = _make_callback_update(requester.id, f"chatreq:{target.referral_code}")
     await public_profile.handle_chat_request_button(update, MagicMock())
 
     text = update.callback_query.message.reply_text.await_args.args[0]

@@ -610,6 +610,27 @@ async def pop_message_report_context(token: str) -> Optional[dict]:
     return json.loads(raw)
 
 
+# مرجعِ مات برای دکمه‌ها. callback_data به دستگاهِ کاربر فرستاده می‌شه و
+# قابلِ خوندن/دستکاریه، پس آیدیِ تلگرامِ طرفِ مقابل هیچ‌وقت نباید توش
+# باشه؛ فقط یه tokenِ تصادفی می‌ره و داده‌ی واقعی سمتِ سرور می‌مونه.
+KEY_CALLBACK_REF = "bluechat:cbref:{token}"
+TTL_CHAT_REF = 60 * 10  # دکمه‌های بعدِ پایانِ چت (مهلتِ ۲دقیقه‌ای + انتخابِ دلیلِ گزارش)
+TTL_BLOCK_REF = 60 * 60 * 24 * 90  # دکمه‌ی بلاکِ فرستنده‌ی ناشناس
+
+
+async def create_callback_ref(data: dict, ttl: int) -> str:
+    import secrets
+
+    token = secrets.token_urlsafe(12)
+    await r.set(KEY_CALLBACK_REF.format(token=token), json.dumps(data), ex=ttl)
+    return token
+
+
+async def get_callback_ref(token: str) -> Optional[dict]:
+    raw = await r.get(KEY_CALLBACK_REF.format(token=token))
+    return json.loads(raw) if raw else None
+
+
 # درخواستِ چت از طریق پروفایلِ عمومی (/user_<code>). کاربر A رو دکمه‌ی
 # «درخواست چت» زیر پروفایلِ B می‌زنه، اول فقط یه نوتیفِ کوتاه به B
 # می‌رسه (بدون هویتِ A)، و وقتی خودِ B روی «مشاهده» بزنه پیامِ کامل با

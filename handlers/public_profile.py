@@ -137,7 +137,7 @@ async def show_public_profile_by_code(update: Update, context: ContextTypes.DEFA
 
     text = await _build_public_profile_text(code, target)
     is_blocked = await is_sender_blocked(viewer_id, target.id)
-    keyboard = public_profile_keyboard(target.id, target.reactions_enabled, is_blocked=is_blocked)
+    keyboard = public_profile_keyboard(target.referral_code, target.reactions_enabled, is_blocked=is_blocked)
 
     if target.photo_file_id:
         try:
@@ -160,11 +160,20 @@ async def _refresh_block_button(query, owner_id: int, target_id: int) -> None:
     if target is None:
         return
     is_blocked = await is_sender_blocked(owner_id, target_id)
-    keyboard = public_profile_keyboard(target_id, target.reactions_enabled, is_blocked=is_blocked)
+    keyboard = public_profile_keyboard(target.referral_code, target.reactions_enabled, is_blocked=is_blocked)
     try:
         await query.message.edit_reply_markup(reply_markup=keyboard)
     except TelegramError:
         pass
+
+
+async def _target_id_from_button(query) -> int | None:
+    """دکمه‌های زیرِ پروفایل فقط کدِ عمومیِ کاربر رو دارن، نه آیدیِ تلگرام."""
+    target = await get_user_by_referral_code(query.data.split(":", 1)[1])
+    if target is None:
+        await query.message.reply_text("⚠️ این دکمه دیگه معتبر نیست؛ پروفایل رو دوباره باز کن.")
+        return None
+    return target.id
 
 
 # بلاک از طریق پروفایلِ عمومی
@@ -172,7 +181,9 @@ async def handle_public_block_button(update: Update, context: ContextTypes.DEFAU
     query = update.callback_query
     await query.answer()
 
-    target_id = int(query.data.split(":", 1)[1])
+    target_id = await _target_id_from_button(query)
+    if target_id is None:
+        return
     owner_id = query.from_user.id
 
     if target_id == owner_id:
@@ -188,7 +199,9 @@ async def handle_public_unblock_button(update: Update, context: ContextTypes.DEF
     query = update.callback_query
     await query.answer()
 
-    target_id = int(query.data.split(":", 1)[1])
+    target_id = await _target_id_from_button(query)
+    if target_id is None:
+        return
     owner_id = query.from_user.id
 
     await unblock_sender(owner_id, target_id)
@@ -202,7 +215,9 @@ async def handle_chat_request_button(update: Update, context: ContextTypes.DEFAU
     query = update.callback_query
     await query.answer()
 
-    target_id = int(query.data.split(":", 1)[1])
+    target_id = await _target_id_from_button(query)
+    if target_id is None:
+        return
     requester_id = query.from_user.id
 
     if target_id == requester_id:
@@ -575,7 +590,10 @@ async def handle_open_reaction_picker(update: Update, context: ContextTypes.DEFA
     query = update.callback_query
     await query.answer()
 
-    target_id = int(query.data.split(":", 1)[1])
+    target_code = query.data.split(":", 1)[1]
+    target_id = await _target_id_from_button(query)
+    if target_id is None:
+        return
     tags = await list_reaction_tags(target_id)
 
     if not tags:
@@ -583,17 +601,21 @@ async def handle_open_reaction_picker(update: Update, context: ContextTypes.DEFA
         return
 
     await query.message.reply_text(
-        "کدوم واکنش رو می‌خوای بفرستی؟", reply_markup=reaction_tags_keyboard(target_id, tags)
+        "کدوم واکنش رو می‌خوای بفرستی؟", reply_markup=reaction_tags_keyboard(target_code, tags)
     )
 
 
 async def handle_send_reaction(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """format: reactsend:<target_id>:<tag_id>"""
+    """format: reactsend:<target_code>:<tag_id>"""
     query = update.callback_query
     await query.answer()
 
-    _, target_id_str, tag_id_str = query.data.split(":")
-    target_id = int(target_id_str)
+    _, target_code, tag_id_str = query.data.split(":")
+    target = await get_user_by_referral_code(target_code)
+    if target is None:
+        await query.edit_message_text("⚠️ این دکمه دیگه معتبر نیست؛ پروفایل رو دوباره باز کن.")
+        return
+    target_id = target.id
     tag_id = int(tag_id_str)
     sender_id = query.from_user.id
 

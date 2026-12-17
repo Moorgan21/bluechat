@@ -247,12 +247,11 @@ REPORT_REASONS = [
 ]
 
 
-def report_reason_keyboard(reported_id: int, session_id: int | None = None) -> InlineKeyboardMarkup:
+def report_reason_keyboard(chat_ref: str) -> InlineKeyboardMarkup:
     """دلیلِ گزارشِ کلِ گفتگو، فقط بعد از پایانِ چت (کنارِ دکمه‌ی
     پاک‌کردنِ تاریخچه) قابل‌دسترسه."""
-    session_part = session_id if session_id is not None else "none"
     rows = [
-        [InlineKeyboardButton(label, callback_data=f"report:reason:{code}:{reported_id}:{session_part}")]
+        [InlineKeyboardButton(label, callback_data=f"report:reason:{code}:{chat_ref}")]
         for label, code in REPORT_REASONS
     ]
     rows.append([InlineKeyboardButton("انصراف", callback_data="report:cancel")])
@@ -261,8 +260,8 @@ def report_reason_keyboard(reported_id: int, session_id: int | None = None) -> I
 
 def message_report_reason_keyboard(token: str) -> InlineKeyboardMarkup:
     """دلیلِ گزارشِ یک پیامِ مشخص (با ریپلای‌کردنِ «گزارش» روی پیامِ
-    طرفِ مقابل)؛ برخلافِ report_reason_keyboard، بجای reported_id/session_id
-    خامِ توی callback_data، یه tokenِ کوتاه داره که متنِ پیامِ گزارش‌شده
+    طرفِ مقابل)؛ اینجا هم توی callback_data
+    فقط یه tokenِ کوتاه می‌ره که متنِ پیامِ گزارش‌شده
     رو (که توی callback_data جا نمی‌شه) از Redis resolve می‌کنه."""
     rows = [
         [InlineKeyboardButton(label, callback_data=f"msgreport:reason:{code}:{token}")]
@@ -272,24 +271,12 @@ def message_report_reason_keyboard(token: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-def delete_history_keyboard(user_a: int, user_b: int, session_id: int | None = None) -> InlineKeyboardMarkup:
-    session_part = session_id if session_id is not None else "none"
-    return InlineKeyboardMarkup(
-        [[InlineKeyboardButton("🗑 پاک کردن تاریخچه چت", callback_data=f"delhist:{user_a}:{user_b}:{session_part}")]]
-    )
-
-
-def end_chat_actions_keyboard(
-    user_a: int, user_b: int, session_id: int | None, reported_id: int
-) -> InlineKeyboardMarkup:
-    """کیبوردِ بعد از پایانِ چت، با دکمه‌ی پاک‌کردنِ تاریخچه و گزارشِ همین
-    گفتگو. reported_id یعنی طرفِ مقابلِ همون کاربری که این کیبورد رو
-    می‌بینه، پس باید جدا برای هر دو نفر ساخته بشه، نه یه کیبوردِ مشترک."""
-    session_part = session_id if session_id is not None else "none"
+def end_chat_actions_keyboard(chat_ref: str) -> InlineKeyboardMarkup:
+    """دکمه‌های بعدِ پایانِ چت. chat_ref از rc.create_callback_ref میاد."""
     return InlineKeyboardMarkup(
         [
-            [InlineKeyboardButton("🗑 پاک کردن تاریخچه چت", callback_data=f"delhist:{user_a}:{user_b}:{session_part}")],
-            [InlineKeyboardButton("🚫 گزارش این گفتگو", callback_data=f"reportsession:{reported_id}:{session_part}")],
+            [InlineKeyboardButton("🗑 پاک کردن تاریخچه چت", callback_data=f"delhist:{chat_ref}")],
+            [InlineKeyboardButton("🚫 گزارش این گفتگو", callback_data=f"reportsession:{chat_ref}")],
         ]
     )
 
@@ -423,14 +410,14 @@ def coins_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def note_reply_keyboard(note_id: str, sender_id: int) -> InlineKeyboardMarkup:
+def note_reply_keyboard(note_id: str, block_ref: str) -> InlineKeyboardMarkup:
     """زیر هر پیامِ ناشناسِ نوتیفی (از طریق لینک ناشناس مستقیم) قرار
     می‌گیره تا صاحب لینک بتونه مستقیم به همون فرستنده پاسخ بده یا
     فرستنده رو برای همیشه بلاک کنه."""
     return InlineKeyboardMarkup(
         [
             [InlineKeyboardButton("↩️ پاسخ دادن", callback_data=f"noterep:{note_id}")],
-            [InlineKeyboardButton("🚫 بلاک کردن فرستنده", callback_data=f"noteblock:{sender_id}")],
+            [InlineKeyboardButton("🚫 بلاک کردن فرستنده", callback_data=f"noteblock:{block_ref}")],
         ]
     )
 
@@ -500,25 +487,25 @@ def city_keyboard(province: str, page: int = 0) -> InlineKeyboardMarkup:
 
 
 # پروفایلِ عمومی (/user_<code>) و سیستمِ واکنش
-def public_profile_keyboard(target_id: int, reactions_enabled: bool, is_blocked: bool = False) -> InlineKeyboardMarkup:
+def public_profile_keyboard(target_code: str, reactions_enabled: bool, is_blocked: bool = False) -> InlineKeyboardMarkup:
     """زیرِ پروفایلی که با /user_<code> باز می‌شه؛ حتی وقتی دو نفر توی
     چتِ فعال نیستن هم دیده می‌شه. is_blocked یعنی بیننده قبلاً همین
-    target_id رو بلاک کرده؛ توی این حالت دکمه به «✅ آنبلاک» عوض می‌شه."""
+    کاربر رو بلاک کرده؛ توی این حالت دکمه به «✅ آنبلاک» عوض می‌شه."""
     block_button = (
-        InlineKeyboardButton("✅ آنبلاک", callback_data=f"pubunblock:{target_id}")
+        InlineKeyboardButton("✅ آنبلاک", callback_data=f"pubunblock:{target_code}")
         if is_blocked
-        else InlineKeyboardButton("🚫 بلاک", callback_data=f"pubblock:{target_id}")
+        else InlineKeyboardButton("🚫 بلاک", callback_data=f"pubblock:{target_code}")
     )
     rows = [
         [
-            InlineKeyboardButton("🚩 گزارش پروفایل", callback_data=f"profilereport:{target_id}"),
+            InlineKeyboardButton("🚩 گزارش پروفایل", callback_data=f"profilereport:{target_code}"),
             block_button,
         ],
-        [InlineKeyboardButton("💬 درخواست چت", callback_data=f"chatreq:{target_id}")],
-        [InlineKeyboardButton("📩 پیام دایرکت", callback_data=f"directmsg:{target_id}")],
+        [InlineKeyboardButton("💬 درخواست چت", callback_data=f"chatreq:{target_code}")],
+        [InlineKeyboardButton("📩 پیام دایرکت", callback_data=f"directmsg:{target_code}")],
     ]
     if reactions_enabled:
-        rows.append([InlineKeyboardButton("😠 ارسال واکنش", callback_data=f"reactopen:{target_id}")])
+        rows.append([InlineKeyboardButton("😠 ارسال واکنش", callback_data=f"reactopen:{target_code}")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -541,10 +528,10 @@ def chat_request_decision_keyboard(request_id: str) -> InlineKeyboardMarkup:
     )
 
 
-def reaction_tags_keyboard(target_id: int, tags: list[dict]) -> InlineKeyboardMarkup:
+def reaction_tags_keyboard(target_code: str, tags: list[dict]) -> InlineKeyboardMarkup:
     """لیستِ تگ‌های خودِ صاحبِ پروفایل رو برای انتخاب نشون می‌ده."""
     rows = [
-        [InlineKeyboardButton(f"#{tag['label']}", callback_data=f"reactsend:{target_id}:{tag['id']}")]
+        [InlineKeyboardButton(f"#{tag['label']}", callback_data=f"reactsend:{target_code}:{tag['id']}")]
         for tag in tags
     ]
     rows.append([InlineKeyboardButton("انصراف", callback_data="generic:cancel")])

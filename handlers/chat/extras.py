@@ -70,7 +70,7 @@ async def show_partner_profile(update: Update, context: ContextTypes.DEFAULT_TYP
     )
 
     is_blocked = await is_sender_blocked(user_id, partner_id)
-    keyboard = public_profile_keyboard(partner_id, partner.reactions_enabled, is_blocked=is_blocked)
+    keyboard = public_profile_keyboard(partner.referral_code, partner.reactions_enabled, is_blocked=is_blocked)
 
     if partner.photo_file_id:
         try:
@@ -150,10 +150,13 @@ async def offer_history_deletion(
         "گفتگو وجود نداره (چون متنش کامل حذف می‌شه)."
     )
 
-    # کیبورد برای هر نفر جدا ساخته می‌شه چون دکمه‌ی گزارش باید طرفِ
-    # مقابلِ همون شخص رو گزارش بده (reported_id برای هر کاربر فرق داره).
-    for uid, partner_of_uid in ((user_a, user_b), (user_b, user_a)):
-        keyboard = end_chat_actions_keyboard(user_a, user_b, session_id, reported_id=partner_of_uid)
+    # آیدیِ هیچ‌کدوم توی دکمه نمی‌ره؛ طرفِ مقابل موقعِ کلیک از روی همین
+    # مرجع و خودِ کلیک‌کننده پیدا می‌شه.
+    chat_ref = await rc.create_callback_ref(
+        {"users": [user_a, user_b], "session_id": session_id}, rc.TTL_CHAT_REF
+    )
+    keyboard = end_chat_actions_keyboard(chat_ref)
+    for uid in (user_a, user_b):
         try:
             await context.bot.send_message(uid, text, reply_markup=keyboard)
         except TelegramError:
@@ -187,14 +190,13 @@ async def handle_delete_history_callback(update: Update, context: ContextTypes.D
     query = update.callback_query
     await query.answer()
 
-    try:
-        parts = query.data.split(":")
-        _, user_a_str, user_b_str, session_id_str = parts
-        user_a, user_b = int(user_a_str), int(user_b_str)
-        session_id = int(session_id_str) if session_id_str != "none" else None
-    except (ValueError, AttributeError):
+    chat_ref = await rc.get_callback_ref(query.data.split(":", 1)[1])
+    if chat_ref is None:
+        await query.edit_message_text("⚠️ این درخواست دیگه معتبر نیست (مهلتِ ۲دقیقه‌ای گذشته).")
         return
 
+    user_a, user_b = chat_ref["users"]
+    session_id = chat_ref["session_id"]
     clicker_id = query.from_user.id
     if clicker_id not in (user_a, user_b):
         return

@@ -119,21 +119,34 @@ async def message_report_reason_callback(update: Update, context: ContextTypes.D
     })
 
 
+async def _resolve_chat_ref(token: str, clicker_id: int) -> tuple[int, int | None] | None:
+    """(reported_id, session_id) رو فقط برای کسی برمی‌گردونه که خودش یکی
+    از دو طرفِ همون گفتگو بوده."""
+    chat_ref = await rc.get_callback_ref(token)
+    if chat_ref is None or clicker_id not in chat_ref["users"]:
+        return None
+    user_a, user_b = chat_ref["users"]
+    return (user_b if clicker_id == user_a else user_a), chat_ref["session_id"]
+
+
 async def start_report_after_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """هندلر دکمه‌ی «🚫 گزارش این گفتگو» که بعد از پایانِ چت (کنارِ دکمه‌ی
     پاک‌کردنِ تاریخچه) نشون داده می‌شه. چون در این حالت دیگه rc.get_partner
-    خالیه (چت تموم شده)، reported_id و session_id مستقیم از callback_data
-    خونده می‌شن. این دکمه دقیقاً همون مهلتِ ۲دقیقه‌ایِ دکمه‌ی پاکسازیِ
+    خالیه (چت تموم شده)، reported_id و session_id از مرجعِ سمتِ سرور
+    (rc.get_callback_ref) خونده می‌شن. این دکمه دقیقاً همون مهلتِ ۲دقیقه‌ایِ دکمه‌ی پاکسازیِ
     تاریخچه رو داره (redis_client.is_post_chat_window_active) — بعد از
     اون، تاریخچه‌ی متنیِ گفتگو خودکار پاک شده و دیگه چیزی برای قضاوتِ
     AI باقی نمونده."""
     query = update.callback_query
     await query.answer()
 
-    _, reported_id_str, session_id_str = query.data.split(":")
-    reported_id = int(reported_id_str)
-    session_id = int(session_id_str) if session_id_str != "none" else None
+    chat_ref_token = query.data.split(":", 1)[1]
     reporter_id = query.from_user.id
+    target = await _resolve_chat_ref(chat_ref_token, reporter_id)
+    if target is None:
+        await query.message.reply_text("⚠️ این درخواست دیگه معتبر نیست (مهلتِ ۲دقیقه‌ای گذشته).")
+        return
+    reported_id, session_id = target
 
     if session_id is not None and not await rc.is_post_chat_window_active(session_id, reporter_id, reported_id):
         await query.message.reply_text("⚠️ این درخواست دیگه معتبر نیست (مهلتِ ۲دقیقه‌ای گذشته).")
@@ -147,7 +160,7 @@ async def start_report_after_chat(update: Update, context: ContextTypes.DEFAULT_
         await query.message.reply_text("ℹ️ این گفتگو هیچ پیامی نداشت؛ چیزی برای گزارش‌دادن وجود نداره.")
         return
 
-    keyboard = report_reason_keyboard(reported_id=reported_id, session_id=session_id)
+    keyboard = report_reason_keyboard(chat_ref_token)
     await query.message.reply_text("دلیل گزارش رو انتخاب کن:", reply_markup=keyboard)
 
 
@@ -159,11 +172,14 @@ async def report_reason_callback(update: Update, context: ContextTypes.DEFAULT_T
         await query.edit_message_text("گزارش لغو شد.")
         return
 
-    # format: report:reason:<code>:<reported_id>:<session_id|none>
-    _, _, reason_code, reported_id_str, session_id_str = query.data.split(":")
+    # format: report:reason:<code>:<chat_ref>
+    _, _, reason_code, chat_ref_token = query.data.split(":", 3)
     reporter_id = query.from_user.id
-    reported_id = int(reported_id_str)
-    session_id = int(session_id_str) if session_id_str != "none" else None
+    target = await _resolve_chat_ref(chat_ref_token, reporter_id)
+    if target is None:
+        await query.edit_message_text("⚠️ این درخواستِ گزارش دیگه معتبر نیست (منقضی شده).")
+        return
+    reported_id, session_id = target
 
     async with async_session() as session:
         report = Report(
@@ -199,13 +215,17 @@ async def handle_profile_report(update: Update, context: ContextTypes.DEFAULT_TY
     اگه واقعاً محتوای نامناسب داشت، کاربر بلافاصله بلاک و گزارش‌دهنده
     ۵ سکه پاداش می‌گیره؛ اگه گزارش اشتباه بود، گزارش‌دهنده یک اخطار
     می‌گیره."""
-    from db import ProfileReport, get_user_profile_snapshot
+    from db import ProfileReport, get_user_by_referral_code, get_user_profile_snapshot
     from profile_judge import judge_profile_report
 
     query = update.callback_query
     await query.answer()
 
-    reported_id = int(query.data.split(":", 1)[1])
+    target = await get_user_by_referral_code(query.data.split(":", 1)[1])
+    if target is None:
+        await query.message.reply_text("⚠️ این دکمه دیگه معتبر نیست؛ پروفایل رو دوباره باز کن.")
+        return
+    reported_id = target.id
     reporter_id = query.from_user.id
 
     if reported_id == reporter_id:
