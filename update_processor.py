@@ -13,17 +13,23 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""پردازشِ هم‌زمانِ آپدیت‌ها، ولی با ترتیبِ تضمین‌شده برای هر کاربر.
+"""پردازشِ هم‌زمانِ آپدیت‌ها، با حفظِ ترتیب.
 
-با `concurrent_updates(True)` ساده، دو پیامِ پشت‌سرهمِ یه کاربر هم‌زمان
-اجرا می‌شن (ترتیبِ رله به‌هم می‌خوره، دکمه‌ی دوبار-زده‌شده دوبار سکه کم
-می‌کنه). اینجا هر آپدیت قبل از اجرا قفلِ کاربرِ خودش رو می‌گیره، و اگه
-کاربر توی چتِ ۱به۱ باشه، قفلِ طرفِ مقابل رو هم (به ترتیبِ صعودیِ آی‌دی،
-برای جلوگیری از deadlock). پس:
+هر آپدیت دو مرحله قفل می‌گیره:
 
-- آپدیت‌های یک کاربر همیشه پشتِ‌سرهم و به ترتیبِ رسیدن اجرا می‌شن؛
-- «پایانِ چت» هم‌زمانِ دو طرف (هر دو /stop بزنن) دوبار refund/پایان نمی‌ده؛
-- کاربرهای نامرتبط همدیگه رو منتظر نمی‌ذارن (مثلاً بررسیِ کندِ یه نفر).
+1. قفلِ «ترتیب»ِ خودِ کاربر، که تا آخرِ کار نگه داشته می‌شه. پس آپدیت‌های
+   یه کاربر همیشه پشتِ‌سرهم و به ترتیبِ رسیدن اجرا می‌شن.
+2. قفلِ «منابع»: خودِ کاربر، طرفِ چتِ ۱به۱‌ش و اتاقش. پس پیام‌های یه چت
+   یا یه اتاق هم‌زمان با هم (و با پایان/اخراج/حذف) اجرا نمی‌شن. بعد از
+   گرفتنِ قفل‌ها وضعیت دوباره خونده می‌شه؛ اگه توی مدتِ انتظار طرف یا
+   اتاق عوض شده بود، رها و دوباره گرفته می‌شه. قفلِ ترتیب دست‌نخورده
+   می‌مونه، پس نوبتِ کاربر به‌هم نمی‌خوره.
+
+قفل‌های منابع همیشه به یه ترتیبِ ثابت گرفته می‌شن و قفلِ ترتیب هیچ‌وقت
+وسطِ نگه‌داشتنِ اون‌ها گرفته نمی‌شه، پس deadlock پیش نمیاد.
+
+این قفل‌ها برای *ترتیب*ه، نه درستیِ داده: jobها و worker.py ازشون رد
+نمی‌شن. جفت‌شدن، پایانِ چت و بازگشتِ سکه توی redis_client اتمیک‌ان.
 """
 
 import asyncio
@@ -35,30 +41,32 @@ from telegram.ext import SimpleUpdateProcessor
 
 logger = logging.getLogger(__name__)
 
-PartnerLookup = Callable[[int], Awaitable[Optional[int]]]
+Lookup = Callable[[int], Awaitable[Optional[int]]]
+MAX_RELOCK_ATTEMPTS = 3
 
 
 class PerUserUpdateProcessor(SimpleUpdateProcessor):
     def __init__(
         self,
         max_concurrent_updates: int = 128,
-        partner_lookup: Optional[PartnerLookup] = None,
+        partner_lookup: Optional[Lookup] = None,
         max_pending_per_user: int = 30,
+        room_lookup: Optional[Lookup] = None,
     ) -> None:
         super().__init__(max_concurrent_updates)
         self._partner_lookup = partner_lookup
+        self._room_lookup = room_lookup
         self._max_pending = max_pending_per_user
-        self._locks: dict[int, list] = {}  # user_id -> [Lock, refcount]
+        self._locks: dict[tuple[str, int], list] = {}  # key -> [Lock, refcount]
         self._pending: dict[int, int] = {}  # user_id -> آپدیت‌های در-انتظار/در-حالِ-اجرا
 
     @asynccontextmanager
-    async def _hold(self, user_ids: list[int]):
-        ids = sorted(set(user_ids))
+    async def _hold(self, keys: set[tuple[str, int]]):
         entries = []
-        for uid in ids:
-            entry = self._locks.setdefault(uid, [asyncio.Lock(), 0])
+        for key in sorted(keys):
+            entry = self._locks.setdefault(key, [asyncio.Lock(), 0])
             entry[1] += 1
-            entries.append((uid, entry))
+            entries.append((key, entry))
         acquired = []
         try:
             for _, entry in entries:
@@ -68,10 +76,34 @@ class PerUserUpdateProcessor(SimpleUpdateProcessor):
         finally:
             for entry in acquired:
                 entry[0].release()
-            for uid, entry in entries:
+            for key, entry in entries:
                 entry[1] -= 1
-                if entry[1] == 0 and self._locks.get(uid) is entry:
-                    del self._locks[uid]
+                if entry[1] == 0 and self._locks.get(key) is entry:
+                    del self._locks[key]
+
+    async def _resource_keys(self, uid: int) -> set[tuple[str, int]]:
+        keys = {("user", uid)}
+        for kind, lookup in (("user", self._partner_lookup), ("room", self._room_lookup)):
+            if lookup is None:
+                continue
+            try:
+                found = await lookup(uid)
+            except Exception:
+                logger.exception("خطا در پیدا کردنِ %s برای قفلِ آپدیت.", kind)
+                continue
+            if found is not None:
+                keys.add((kind, found))
+        return keys
+
+    async def _run_locked(self, uid: int, coroutine: Awaitable[Any]) -> None:
+        keys = await self._resource_keys(uid)
+        for attempt in range(1, MAX_RELOCK_ATTEMPTS + 1):
+            async with self._hold(keys):
+                current = await self._resource_keys(uid)
+                if current <= keys or attempt == MAX_RELOCK_ATTEMPTS:
+                    await coroutine
+                    return
+            keys = current
 
     async def do_process_update(self, update: object, coroutine: Awaitable[Any]) -> None:
         user = getattr(update, "effective_user", None)
@@ -90,17 +122,8 @@ class PerUserUpdateProcessor(SimpleUpdateProcessor):
 
         self._pending[uid] = self._pending.get(uid, 0) + 1
         try:
-            ids = [uid]
-            if self._partner_lookup is not None:
-                try:
-                    partner_id = await self._partner_lookup(uid)
-                except Exception:
-                    logger.exception("خطا در پیدا کردنِ partner برای قفلِ آپدیت.")
-                    partner_id = None
-                if partner_id is not None:
-                    ids.append(partner_id)
-            async with self._hold(ids):
-                await coroutine
+            async with self._hold({("order", uid)}):
+                await self._run_locked(uid, coroutine)
         finally:
             left = self._pending.get(uid, 1) - 1
             if left <= 0:

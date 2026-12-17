@@ -19,6 +19,7 @@
 """
 
 import logging
+from datetime import datetime
 
 from telegram import Update
 from telegram.error import TelegramError
@@ -75,17 +76,24 @@ async def try_match(user_id: int, context: ContextTypes.DEFAULT_TYPE, desired_ge
     excluded = await get_block_related_ids(user_id)
     for _ in range(10):
         entered, partner_id = await rc.atomic_match_or_enqueue(user_id, desired_gender, excluded)
-        if not entered or partner_id is None:
+        if not entered or partner_id is None or partner_id == rc.ALREADY_PAIRED:
             break
         if not await is_user_banned(partner_id):
             break
+        await rc.unpair(user_id)
         # کاربرِ بن‌شده‌ی مانده در صف: از صف درآمده، پس نادیده‌اش بگیر و دوباره بگرد
         excluded = excluded | {partner_id}
+        partner_id = None
+
+    if partner_id == rc.ALREADY_PAIRED:
+        # وسطِ کار از مسیرِ دیگه‌ای جفت شده؛ هزینه‌ی این جستجو برمی‌گرده
+        if await rc.pop_chat_payer(user_id):
+            await refund_coins(user_id, rc.CHAT_COIN_COST, "search_failed_refund")
+        return False
 
     if not entered:
-        if await rc.is_chat_payer(user_id):
+        if await rc.pop_chat_payer(user_id):
             await refund_coins(user_id, rc.CHAT_COIN_COST, "search_failed_refund")
-            await rc.r.delete(rc.KEY_CHAT_PAYER.format(user_id=user_id))
         await context.bot.send_message(
             user_id,
             "⚠️ برای ورود به صف باید جنسیتت توی پروفایل تنظیم شده باشه. "
@@ -113,19 +121,20 @@ async def try_match(user_id: int, context: ContextTypes.DEFAULT_TYPE, desired_ge
         )
         return False
 
-    # partner همین الان و atomic پیدا شد؛ خودِ user_id هیچ‌وقت enqueue
-    # نشد (فقط partner از صف حذف شده)، پس دیگه نیازی به dequeue(user_id) نیست.
+    # جفت توی خودِ اسکریپتِ matching ثبت شده؛ اینجا فقط تشریفاتشه.
     await _unpin_queue_message(user_id, context)
     await _unpin_queue_message(partner_id, context)
-
-    await rc.set_partner(user_id, partner_id)
 
     async with async_session() as session:
         chat_session = ChatSession(user_a_id=user_id, user_b_id=partner_id)
         session.add(chat_session)
         await session.commit()
         await session.refresh(chat_session)
-        await rc.set_session_id(user_id, partner_id, chat_session.id)
+        if not await rc.set_session_id(user_id, partner_id, chat_session.id):
+            # چت قبل از ساخته‌شدنِ رکورد تموم شده
+            chat_session.ended_at = datetime.utcnow()
+            await session.commit()
+            return False
 
     await increment_total_chats([user_id, partner_id])
 
@@ -161,15 +170,13 @@ async def _queue_timeout_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     اطلاع می‌ده که کسی پیدا نشد."""
     user_id = context.job.data["user_id"]
 
-    if not await rc.is_waiting(user_id):
+    if not await rc.dequeue(user_id):
         return  # قبلاً match شده یا خودش /stop زده؛ کاری لازم نیست
 
-    await rc.dequeue(user_id)
     await _unpin_queue_message(user_id, context)
 
-    if await rc.is_chat_payer(user_id):
+    if await rc.pop_chat_payer(user_id):
         await refund_coins(user_id, rc.CHAT_COIN_COST, "search_timeout_refund")
-        await rc.r.delete(rc.KEY_CHAT_PAYER.format(user_id=user_id))
 
     try:
         await context.bot.send_message(

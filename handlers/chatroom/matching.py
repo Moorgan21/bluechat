@@ -26,6 +26,7 @@ per-searcher؛ فقط همون job_queueِ استانداردِ پروژه بر�
 """
 
 import logging
+import time
 
 from telegram import Update
 from telegram.error import TelegramError
@@ -167,7 +168,8 @@ async def handle_cancel_room_join_button(update: Update, context: ContextTypes.D
             pass
         return
 
-    await rc.dequeue_room_join(user_id, desired_gender)
+    if not await rc.dequeue_room_join(user_id, desired_gender):
+        return  # همین لحظه claim یا منقضی شده
     _cancel_room_join_timeout_job(user_id, context)
     await refund_coins(user_id, ROOM_JOIN_COST, "room_join_cancel_refund")
 
@@ -190,10 +192,9 @@ async def _room_join_timeout_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = context.job.data["user_id"]
     desired_gender = context.job.data["desired_gender"]
 
-    if await rc.is_waiting_room_join(user_id) is None:
+    if not await rc.dequeue_room_join(user_id, desired_gender):
         return  # قبلاً claim شده؛ کاری لازم نیست
 
-    await rc.dequeue_room_join(user_id, desired_gender)
     await refund_coins(user_id, ROOM_JOIN_COST, "room_join_timeout_refund")
 
     try:
@@ -226,21 +227,31 @@ async def try_fill_room_from_queue(room_id: int, context: ContextTypes.DEFAULT_T
             return
 
         candidate_id, gender_bucket = candidate
+        # اول claim، بعد join: وگرنه لغو/تایم‌اوتِ هم‌زمان سکه رو پس می‌داد
+        # و کاربر باز هم عضو می‌شد
+        score = await rc.claim_room_join(candidate_id, gender_bucket)
+        if score is None:
+            continue
+
         joined_room, error = await join_chat_room(
             candidate_id, room_id, conflict_check=lambda: _redis_conflict_check(candidate_id)
         )
 
         if error == "gender_mismatch":
             # جنسیتِ این کاندیدا به این اتاق نمی‌خونه؛ تو صف می‌مونه برای اتاقِ مناسبِ بعدی
+            await rc.restore_room_join(candidate_id, gender_bucket, score)
             skipped.add(candidate_id)
             continue
 
         if error in ("room_full", "room_not_open", "not_found"):
-            # مشکل از خودِ اتاقه، نه از کاندیدا؛ دست‌نخورده تو صف
-            # می‌مونه تا وقتِ خودش (تایم‌اوت یا اتاقِ دیگه) برسه.
+            # مشکل از خودِ اتاقه، نه از کاندیدا؛ با همون نوبت برمی‌گرده تو صف
+            await rc.restore_room_join(candidate_id, gender_bucket, score)
+            if time.time() - score >= rc.ROOM_JOIN_TIMEOUT_SECONDS:
+                # تایم‌اوتش دقیقاً وسطِ claim رد شده؛ خودمون تسویه‌ش می‌کنیم
+                if await rc.dequeue_room_join(candidate_id, gender_bucket):
+                    await refund_coins(candidate_id, ROOM_JOIN_COST, "room_join_timeout_refund")
             return
 
-        await rc.dequeue_room_join(candidate_id, gender_bucket)
         _cancel_room_join_timeout_job(candidate_id, context)
 
         if joined_room is None:

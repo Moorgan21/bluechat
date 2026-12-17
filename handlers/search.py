@@ -31,13 +31,15 @@
 بدونِ اون، دکمه‌ی فیلترِ فاصله صراحتاً می‌گه اول باید از «افراد نزدیک»
 موقعیت رو به اشتراک بذاری."""
 
+from datetime import datetime
+
 from geoalchemy2.functions import ST_DWithin, ST_Distance
 from sqlalchemy import select
 from telegram import Update
 from telegram.ext import ContextTypes
 
 import redis_client as rc
-from db import Gender, User, async_session, deduct_coins, get_block_related_ids, get_or_create_user
+from db import Gender, User, async_session, deduct_coins, get_block_related_ids, get_or_create_user, refund_coins
 from handlers.chat import check_room_conflict, try_match
 from keyboards import search_city_keyboard, search_distance_keyboard, search_province_keyboard, search_users_keyboard
 
@@ -330,23 +332,24 @@ async def run_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         cand_desired = await rc.get_desired_gender(cand_id)
         if cand_desired is not None and cand_desired != my_gender:
             continue
-        # dequeue با ZREM اتمیکه، فقط یه کوروتین True می‌گیره پس double-claim نمی‌شه
-        if not await rc.dequeue(cand_id):
-            continue
-        if await rc.get_partner(cand_id) is not None:
-            continue
-        matched_id = cand_id
-        break
+        # claim و جفت‌شدن توی یه اسکریپتِ اتمیک
+        claim = await rc.claim_waiting_partner(user_id, cand_id)
+        if claim == rc.ALREADY_PAIRED:
+            if await rc.pop_chat_payer(user_id):
+                await refund_coins(user_id, rc.CHAT_COIN_COST, "search_failed_refund")
+            await query.edit_message_text("الان توی یه گفتگو هستی.")
+            return
+        if claim == 1:
+            matched_id = cand_id
+            break
 
     if matched_id is not None:
-        await rc.dequeue(user_id)
         from handlers.chat.matching import _unpin_queue_message
         import metrics
 
         await _unpin_queue_message(matched_id, context)
         metrics.chats_started.inc()
         metrics.active_chats.inc()
-        await rc.set_partner(user_id, matched_id)
         await query.edit_message_text("✅ یک کاربر منطبق با فیلترهات پیدا شد! گفتگو شروع شد.")
         from db import ChatSession, increment_total_chats
         from keyboards import in_chat_reply_keyboard
@@ -356,7 +359,10 @@ async def run_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             session.add(chat_session)
             await session.commit()
             await session.refresh(chat_session)
-            await rc.set_session_id(user_id, matched_id, chat_session.id)
+            if not await rc.set_session_id(user_id, matched_id, chat_session.id):
+                chat_session.ended_at = datetime.utcnow()
+                await session.commit()
+                return
 
         await increment_total_chats([user_id, matched_id])
 

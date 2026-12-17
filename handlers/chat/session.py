@@ -36,8 +36,7 @@ from .matching import _unpin_queue_message, check_room_conflict, try_match
 logger = logging.getLogger(__name__)
 
 
-async def _end_session_record(user_a: int, user_b: int, ended_by: int) -> int | None:
-    session_id = await rc.get_session_id(user_a)
+async def _end_session_record(session_id: int | None, ended_by: int) -> int | None:
     if session_id is None:
         return None
     async with async_session() as session:
@@ -48,8 +47,6 @@ async def _end_session_record(user_a: int, user_b: int, ended_by: int) -> int | 
             chat_session.ended_at = datetime.utcnow()
             chat_session.ended_by = ended_by
             await session.commit()
-    await rc.clear_session_id(user_a)
-    await rc.clear_session_id(user_b)
     metrics.chats_ended.inc()
     metrics.active_chats.dec()
     return session_id
@@ -65,28 +62,22 @@ async def handle_cancel_queue_button(update: Update, context: ContextTypes.DEFAU
 async def stop_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = update.effective_user.id
 
-    if await rc.is_waiting(user_id):
-        await rc.dequeue(user_id)
+    # dequeue خودش گیتِ اتمیکه: اگه همین لحظه match شده باشه False می‌ده و
+    # می‌ریم سراغِ پایانِ چت
+    if await rc.dequeue(user_id):
         await _unpin_queue_message(user_id, context)
-        if await rc.is_chat_payer(user_id):
+        if await rc.pop_chat_payer(user_id):
             await refund_coins(user_id, rc.CHAT_COIN_COST, "search_cancel_refund")
-            await rc.r.delete(rc.KEY_CHAT_PAYER.format(user_id=user_id))
         await update.effective_message.reply_text(
             "از صف انتظار خارج شدی.",
             reply_markup=main_reply_keyboard(),
         )
         return
 
-    # پیش از clear_partner، وضعیت payer و تعداد پیام‌ها رو می‌گیریم
-    partner_id = await rc.get_partner(user_id)
-    if partner_id is not None:
-        msg_count = await rc.get_chat_msg_count(user_id, partner_id)
-        user_is_payer = await rc.is_chat_payer(user_id)
-        partner_is_payer = await rc.is_chat_payer(partner_id)
-
-    partner_id = await rc.clear_partner(user_id)
-    if partner_id is not None:
-        session_id = await _end_session_record(user_id, partner_id, ended_by=user_id)
+    ended = await rc.end_chat(user_id)
+    if ended is not None:
+        partner_id, msg_count, user_is_payer, partner_is_payer, _ = ended
+        session_id = await _end_session_record(ended.session_id, ended_by=user_id)
 
         async with async_session() as session:
             ender = await session.get(User, user_id)
@@ -142,18 +133,10 @@ async def next_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.effective_message.reply_text("در حال حاضر توی صف انتظاری. کمی صبر کن 🙂")
         return
 
-    prev_partner = await rc.get_partner(user_id)
-    prev_msg_count = 0
-    prev_user_is_payer = False
-    prev_partner_is_payer = False
-    if prev_partner is not None:
-        prev_msg_count = await rc.get_chat_msg_count(user_id, prev_partner)
-        prev_user_is_payer = await rc.is_chat_payer(user_id)
-        prev_partner_is_payer = await rc.is_chat_payer(prev_partner)
-
-    partner_id = await rc.clear_partner(user_id)
-    if partner_id is not None:
-        session_id = await _end_session_record(user_id, partner_id, ended_by=user_id)
+    ended = await rc.end_chat(user_id)
+    if ended is not None:
+        partner_id, prev_msg_count, prev_user_is_payer, prev_partner_is_payer, _ = ended
+        session_id = await _end_session_record(ended.session_id, ended_by=user_id)
 
         async with async_session() as session:
             ender = await session.get(User, user_id)

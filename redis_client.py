@@ -25,7 +25,7 @@ state لحظه‌ایِ گفتگو رو نگه می‌داره.
 
 import json
 import os
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import redis.asyncio as redis
 
@@ -159,6 +159,12 @@ async def set_chat_payer(user_id: int) -> None:
     await r.set(KEY_CHAT_PAYER.format(user_id=user_id), "1", ex=60 * 60 * 12)
 
 
+async def pop_chat_payer(user_id: int) -> bool:
+    """علامتِ payer رو برمی‌داره؛ فقط یه صداکننده True می‌گیره، پس بازگشتِ
+    سکه باید فقط با True انجام بشه."""
+    return bool(await r.delete(KEY_CHAT_PAYER.format(user_id=user_id)))
+
+
 async def is_chat_payer(user_id: int) -> bool:
     return bool(await r.exists(KEY_CHAT_PAYER.format(user_id=user_id)))
 
@@ -194,6 +200,13 @@ local now = ARGV[4]
 local desired_key_prefix = ARGV[5]
 local excluded = {}
 for id in string.gmatch(ARGV[6] or "", "[^,]+") do excluded[id] = true end
+local partner_prefix = ARGV[7]
+local chat_start_prefix = ARGV[8]
+
+-- همین الان از یه مسیرِ دیگه جفت شده؛ نه وارد صف بشه نه کسی رو claim کنه
+if redis.call("EXISTS", partner_prefix .. self_id) == 1 then
+    return -1
+end
 
 local qkeys = {}
 qkeys["male"] = KEYS[1]
@@ -210,12 +223,22 @@ end
 for _, gender in ipairs(candidate_genders) do
     local members = redis.call("ZRANGE", qkeys[gender], 0, -1)
     for _, candidate_id in ipairs(members) do
-        if candidate_id ~= self_id and not excluded[candidate_id] then
+        if redis.call("EXISTS", partner_prefix .. candidate_id) == 1 then
+            -- ورودیِ کهنه: کسی که الان توی چته نباید توی صف باشه
+            redis.call("ZREM", qkeys[gender], candidate_id)
+        elseif candidate_id ~= self_id and not excluded[candidate_id] then
             local candidate_desired = redis.call("GET", desired_key_prefix .. candidate_id)
             if candidate_desired == false or candidate_desired == own_gender then
                 redis.call("ZREM", KEYS[1], candidate_id)
                 redis.call("ZREM", KEYS[2], candidate_id)
                 redis.call("DEL", desired_key_prefix .. candidate_id)
+                redis.call("ZREM", KEYS[1], self_id)
+                redis.call("ZREM", KEYS[2], self_id)
+                redis.call("DEL", desired_key_prefix .. self_id)
+                redis.call("SET", partner_prefix .. self_id, candidate_id)
+                redis.call("SET", partner_prefix .. candidate_id, self_id)
+                redis.call("SET", chat_start_prefix .. self_id, now, "EX", 86400)
+                redis.call("SET", chat_start_prefix .. candidate_id, now, "EX", 86400)
                 return candidate_id
             end
         end
@@ -238,15 +261,17 @@ async def atomic_match_or_enqueue(
     user_id: int, desired_gender: Optional[str], exclude_ids=()
 ) -> tuple[bool, Optional[int]]:
     """جایگزینِ atomic برای «pop_matching_waiting بعد enqueue»؛ توی یه
-    round-trip واحد یا یه partnerِ سازگار پیدا و claim می‌کنه، یا (اگه
+    round-trip واحد یا یه partnerِ سازگار پیدا و *جفت* می‌کنه، یا (اگه
     کسی نبود) خودِ کاربر رو توی صفِ جنسیتِ خودش enqueue می‌کنه.
 
     خروجی (entered, partner_id):
     - (False, None): جنسیتِ خودِ کاربر توی پروفایل تنظیم نشده، پس
       اصلاً وارد صف نشد.
     - (True, None): صف‌شد و منتظره؛ کسی این لحظه پیدا نشد.
-    - (True, partner_id): بلافاصله matched شد؛ partner از قبل از صف
-      حذف شده (خودِ user_id هیچ‌وقت enqueue نشد)."""
+    - (True, partner_id): بلافاصله matched شد؛ partner از صف حذف و جفت
+      توی همون اسکریپت ثبت شده (نیازی به set_partner نیست).
+    - (True, ALREADY_PAIRED): خودِ کاربر همین الان از مسیرِ دیگه‌ای
+      (جستجوی فیلتردار، قبولِ درخواستِ چت) جفت شده؛ هیچ تغییری نکرد."""
     import time
 
     own_gender = await _user_gender_str(user_id)
@@ -265,9 +290,14 @@ async def atomic_match_or_enqueue(
             time.time(),
             KEY_USER_DESIRED_GENDER.format(user_id=""),
             ",".join(str(i) for i in exclude_ids),
+            KEY_PARTNER.format(user_id=""),
+            KEY_CHAT_START.format(user_id=""),
         ],
     )
     return True, (int(result) if result else None)
+
+
+ALREADY_PAIRED = -1
 
 
 async def purge_stale_queue_entries() -> int:
@@ -307,13 +337,134 @@ async def pop_queue_pin_message(user_id: int) -> Optional[int]:
     return int(val)
 
 
-async def set_partner(user_a: int, user_b: int) -> None:
+# --- جفت‌کردن و جداکردنِ اتمیک ---
+# قبلاً «چک کن آزاده، بعد ست کن» و «بخون، بعد پاک کن» چند round-trip جدا
+# بودن؛ با پردازشِ هم‌زمان، دو مسیر می‌تونستن یه نفر رو دو بار جفت کنن یا
+# پایانِ یه چت رو دو بار حساب کنن (دو بار بازگشتِ سکه). قفلِ آپدیت‌ها
+# (update_processor) فقط ترتیب رو تضمین می‌کنه؛ درستی از اینجا میاد، چون
+# jobها و worker.py اصلاً از اون قفل‌ها رد نمی‌شن.
+
+# KEYS: partner_a, partner_b, start_a, start_b, male_q, female_q, desired_a, desired_b
+# ARGV: a, b, now, require_b_waiting
+_PAIR_LUA = """
+local a, b = ARGV[1], ARGV[2]
+if a == b or redis.call("EXISTS", KEYS[1]) == 1 then return -1 end
+if redis.call("EXISTS", KEYS[2]) == 1 then return 0 end
+if ARGV[4] == "1" and not redis.call("ZSCORE", KEYS[5], b) and not redis.call("ZSCORE", KEYS[6], b) then
+    return 0
+end
+redis.call("ZREM", KEYS[5], a, b)
+redis.call("ZREM", KEYS[6], a, b)
+redis.call("DEL", KEYS[7], KEYS[8])
+redis.call("SET", KEYS[1], b)
+redis.call("SET", KEYS[2], a)
+redis.call("SET", KEYS[3], ARGV[3], "EX", 86400)
+redis.call("SET", KEYS[4], ARGV[3], "EX", 86400)
+return 1
+"""
+_pair_script = r.register_script(_PAIR_LUA)
+
+
+async def _pair(user_a: int, user_b: int, require_b_waiting: bool) -> int:
     import time as _time
-    now = _time.time()
-    await r.set(KEY_PARTNER.format(user_id=user_a), user_b)
-    await r.set(KEY_PARTNER.format(user_id=user_b), user_a)
-    await r.set(KEY_CHAT_START.format(user_id=user_a), now, ex=60 * 60 * 24)
-    await r.set(KEY_CHAT_START.format(user_id=user_b), now, ex=60 * 60 * 24)
+
+    return int(await _pair_script(
+        keys=[
+            KEY_PARTNER.format(user_id=user_a),
+            KEY_PARTNER.format(user_id=user_b),
+            KEY_CHAT_START.format(user_id=user_a),
+            KEY_CHAT_START.format(user_id=user_b),
+            KEY_WAITING_QUEUE_BY_GENDER.format(gender="male"),
+            KEY_WAITING_QUEUE_BY_GENDER.format(gender="female"),
+            KEY_USER_DESIRED_GENDER.format(user_id=user_a),
+            KEY_USER_DESIRED_GENDER.format(user_id=user_b),
+        ],
+        args=[str(user_a), str(user_b), _time.time(), "1" if require_b_waiting else "0"],
+    ))
+
+
+async def set_partner(user_a: int, user_b: int) -> bool:
+    """دو نفر رو جفت می‌کنه، فقط اگه هیچ‌کدوم همین الان جفت نباشه. هر دو
+    از صف هم خارج می‌شن. False یعنی هیچ تغییری انجام نشد."""
+    return await _pair(user_a, user_b, require_b_waiting=False) == 1
+
+
+async def claim_waiting_partner(user_id: int, candidate_id: int) -> int:
+    """یه کاندیدای *منتظرِ صف* رو claim و جفت می‌کنه. خروجی: 1 موفق،
+    0 کاندیدا دیگه در دسترس نیست، ALREADY_PAIRED خودِ user_id جفت شده."""
+    return await _pair(user_id, candidate_id, require_b_waiting=True)
+
+
+# KEYS: partner_self
+# ARGV: self, partner_p, secure_p, start_p, payer_p, session_p, msgs_p, mode
+# mode "unpair" فقط جفت رو باز می‌کنه و به سکه/سشن دست نمی‌زنه.
+_END_CHAT_LUA = """
+local me = ARGV[1]
+local partner = redis.call("GET", KEYS[1])
+if not partner then return false end
+local lo, hi = me, partner
+if tonumber(partner) < tonumber(me) then lo, hi = partner, me end
+local msgs_key = ARGV[7] .. lo .. ":" .. hi
+local count = redis.call("GET", msgs_key) or "0"
+local my_payer = redis.call("EXISTS", ARGV[5] .. me)
+local partner_payer = redis.call("EXISTS", ARGV[5] .. partner)
+local session_id = redis.call("GET", ARGV[6] .. me) or ""
+local ids = {me}
+-- فقط اگه طرفِ مقابل هنوز به ما اشاره می‌کنه به کلیدهاش دست بزن
+if redis.call("GET", ARGV[2] .. partner) == me then ids = {me, partner} end
+for _, id in ipairs(ids) do
+    redis.call("DEL", ARGV[2] .. id, ARGV[4] .. id)
+    if ARGV[8] ~= "unpair" then
+        redis.call("DEL", ARGV[3] .. id, ARGV[5] .. id, ARGV[6] .. id)
+    end
+end
+if ARGV[8] ~= "unpair" then redis.call("DEL", msgs_key) end
+return {partner, count, my_payer, partner_payer, session_id}
+"""
+_end_chat_script = r.register_script(_END_CHAT_LUA)
+
+
+class EndedChat(NamedTuple):
+    partner_id: int
+    msg_count: int
+    user_is_payer: bool
+    partner_is_payer: bool
+    session_id: Optional[int]
+
+
+async def _run_end_chat(user_id: int, mode: str) -> Optional[EndedChat]:
+    res = await _end_chat_script(
+        keys=[KEY_PARTNER.format(user_id=user_id)],
+        args=[
+            str(user_id),
+            KEY_PARTNER.format(user_id=""),
+            KEY_SECURE_CHAT.format(user_id=""),
+            KEY_CHAT_START.format(user_id=""),
+            KEY_CHAT_PAYER.format(user_id=""),
+            KEY_SESSION_ID.format(user_id=""),
+            KEY_CHAT_MSG_COUNT.format(pair_key=""),
+            mode,
+        ],
+    )
+    if not res:
+        return None
+    partner, count, my_payer, partner_payer, session_id = res
+    return EndedChat(
+        int(partner), int(count), bool(my_payer), bool(partner_payer),
+        int(session_id) if session_id else None,
+    )
+
+
+async def end_chat(user_id: int) -> Optional[EndedChat]:
+    """چت رو برای هر دو طرف می‌بنده و همه‌چیزِ لازم برای تسویه رو همون
+    لحظه برمی‌گردونه. از چند صداکننده‌ی هم‌زمان فقط یکی نتیجه می‌گیره،
+    پس بازگشتِ سکه و پیامِ پایان دقیقاً یک بار انجام می‌شه."""
+    return await _run_end_chat(user_id, "end")
+
+
+async def unpair(user_id: int) -> None:
+    """جفتی که همین الان ساخته شد و نباید می‌شد رو باز می‌کنه."""
+    await _run_end_chat(user_id, "unpair")
 
 
 async def get_chat_start(user_id: int) -> Optional[float]:
@@ -327,18 +478,8 @@ async def get_partner(user_id: int) -> Optional[int]:
 
 
 async def clear_partner(user_id: int) -> Optional[int]:
-    partner_id = await get_partner(user_id)
-    await r.delete(KEY_PARTNER.format(user_id=user_id))
-    if partner_id is not None:
-        await r.delete(KEY_PARTNER.format(user_id=partner_id))
-        await r.delete(KEY_SECURE_CHAT.format(user_id=user_id))
-        await r.delete(KEY_SECURE_CHAT.format(user_id=partner_id))
-        await r.delete(KEY_CHAT_START.format(user_id=user_id))
-        await r.delete(KEY_CHAT_START.format(user_id=partner_id))
-        await r.delete(KEY_CHAT_PAYER.format(user_id=user_id))
-        await r.delete(KEY_CHAT_PAYER.format(user_id=partner_id))
-        await r.delete(KEY_CHAT_MSG_COUNT.format(pair_key=pair_key(user_id, partner_id)))
-    return partner_id
+    ended = await end_chat(user_id)
+    return ended.partner_id if ended else None
 
 
 async def link_messages(
@@ -488,9 +629,27 @@ async def is_post_chat_window_active(session_id: Optional[int], user_a: int, use
     return bool(await r.exists(f"{key}:active"))
 
 
-async def set_session_id(user_a: int, user_b: int, session_id: int) -> None:
-    await r.set(KEY_SESSION_ID.format(user_id=user_a), session_id)
-    await r.set(KEY_SESSION_ID.format(user_id=user_b), session_id)
+_SET_SESSION_LUA = """
+if redis.call("GET", KEYS[1]) ~= ARGV[1] or redis.call("GET", KEYS[2]) ~= ARGV[2] then return 0 end
+redis.call("SET", KEYS[3], ARGV[3])
+redis.call("SET", KEYS[4], ARGV[3])
+return 1
+"""
+_set_session_script = r.register_script(_SET_SESSION_LUA)
+
+
+async def set_session_id(user_a: int, user_b: int, session_id: int) -> bool:
+    """فقط اگه این دو نفر هنوز با هم جفت باشن ثبت می‌کنه. False یعنی چت
+    قبل از ساخته‌شدنِ رکوردِ سشن تموم شده."""
+    return bool(await _set_session_script(
+        keys=[
+            KEY_PARTNER.format(user_id=user_a),
+            KEY_PARTNER.format(user_id=user_b),
+            KEY_SESSION_ID.format(user_id=user_a),
+            KEY_SESSION_ID.format(user_id=user_b),
+        ],
+        args=[str(user_b), str(user_a), session_id],
+    ))
 
 
 async def get_session_id(user_id: int) -> Optional[int]:
@@ -707,12 +866,15 @@ async def count_active_chat_requests(requester_id: int) -> int:
     return await r.scard(KEY_CHAT_REQUEST_BY_REQUESTER.format(requester_id=requester_id))
 
 
-async def clear_chat_request(request_id: str) -> None:
+async def clear_chat_request(request_id: str) -> bool:
+    """درخواست رو برمی‌داره. True فقط به کسی می‌رسه که واقعاً پاکش کرده؛
+    قبول، رد و انقضا باید فقط با True ادامه بدن."""
     data = await get_chat_request(request_id)
-    await r.delete(KEY_CHAT_REQUEST.format(request_id=request_id))
+    claimed = bool(await r.delete(KEY_CHAT_REQUEST.format(request_id=request_id)))
     await r.zrem(KEY_CHAT_REQUEST_PENDING, request_id)
     if data is not None:
         await r.srem(KEY_CHAT_REQUEST_BY_REQUESTER.format(requester_id=data["requester_id"]), request_id)
+    return claimed
 
 
 async def pop_expired_chat_requests(timeout_seconds: int = CHAT_REQUEST_TIMEOUT_SECONDS) -> list[dict]:
@@ -729,7 +891,8 @@ async def pop_expired_chat_requests(timeout_seconds: int = CHAT_REQUEST_TIMEOUT_
     results = []
     for request_id in expired_ids:
         data = await get_chat_request(request_id)
-        await r.delete(KEY_CHAT_REQUEST.format(request_id=request_id))
+        if not await r.delete(KEY_CHAT_REQUEST.format(request_id=request_id)):
+            data = None  # همین لحظه قبول/رد شده
         await r.zrem(KEY_CHAT_REQUEST_PENDING, request_id)
         if data is not None:
             await r.srem(KEY_CHAT_REQUEST_BY_REQUESTER.format(requester_id=data["requester_id"]), request_id)
@@ -759,6 +922,21 @@ async def dequeue_room_join(user_id: int, desired_gender: str) -> bool:
     key = KEY_ROOM_JOIN_QUEUE_BY_GENDER.format(gender=desired_gender)
     count = await r.zrem(key, str(user_id))
     return count > 0
+
+
+async def claim_room_join(user_id: int, desired_gender: str) -> Optional[float]:
+    """کاندیدا رو اتمیک از صف برمی‌داره و زمانِ ورودش رو برمی‌گردونه (برای
+    برگردوندن با همون نوبت). None یعنی یکی دیگه زودتر برداشته."""
+    key = KEY_ROOM_JOIN_QUEUE_BY_GENDER.format(gender=desired_gender)
+    async with r.pipeline(transaction=True) as pipe:
+        pipe.zscore(key, str(user_id))
+        pipe.zrem(key, str(user_id))
+        score, removed = await pipe.execute()
+    return float(score) if removed else None
+
+
+async def restore_room_join(user_id: int, desired_gender: str, score: float) -> None:
+    await r.zadd(KEY_ROOM_JOIN_QUEUE_BY_GENDER.format(gender=desired_gender), {str(user_id): score})
 
 
 async def is_waiting_room_join(user_id: int) -> Optional[str]:

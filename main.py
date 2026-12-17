@@ -687,13 +687,15 @@ def main() -> None:
         raise RuntimeError("متغیر محیطی BOT_TOKEN تنظیم نشده.")
 
     # آپدیت‌ها هم‌زمان پردازش می‌شن (یه هندلرِ کند بقیه رو معطل نمی‌کنه)،
-    # ولی آپدیت‌های هر کاربر (و طرفِ چتِ ۱به۱‌ش) پشتِ‌سرهم و به ترتیب اجرا
-    # می‌شن؛ نگاه کن به update_processor.py.
+    # ولی آپدیت‌های هر کاربر، طرفِ چتِ ۱به۱‌ش و هم‌اتاقی‌هاش پشتِ‌سرهم
+    # اجرا می‌شن؛ نگاه کن به update_processor.py.
     app = (
         Application.builder()
         .token(BOT_TOKEN)
         .post_init(post_init)
-        .concurrent_updates(PerUserUpdateProcessor(128, partner_lookup=rc.get_partner))
+        .concurrent_updates(
+            PerUserUpdateProcessor(128, partner_lookup=rc.get_partner, room_lookup=rc.get_active_room)
+        )
         .build()
     )
 

@@ -55,11 +55,11 @@ async def _leave_queues(user_id: int) -> None:
 
 
 async def _close_active_1to1_chat(bot: Bot, user_id: int) -> None:
-    partner_id = await rc.clear_partner(user_id)
-    if partner_id is None:
+    ended = await rc.end_chat(user_id)
+    if ended is None:
         return
+    partner_id, session_id = ended.partner_id, ended.session_id
 
-    session_id = await rc.get_session_id(user_id)
     if session_id is not None:
         async with async_session() as session:
             chat_session = await session.get(ChatSession, session_id)
@@ -67,8 +67,6 @@ async def _close_active_1to1_chat(bot: Bot, user_id: int) -> None:
                 chat_session.ended_at = datetime.utcnow()
                 chat_session.ended_by = user_id
                 await session.commit()
-        await rc.clear_session_id(user_id)
-        await rc.clear_session_id(partner_id)
 
     try:
         await bot.send_message(

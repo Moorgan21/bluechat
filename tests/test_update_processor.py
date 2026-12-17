@@ -75,3 +75,63 @@ async def test_excess_updates_for_one_user_are_dropped():
 
     await asyncio.gather(*[proc.process_update(_upd(1), handler(i)) for i in range(5)])
     assert ran == [0, 1]
+
+
+async def _max_parallel(proc, *uids):
+    running = 0
+    peak = 0
+
+    async def handler():
+        nonlocal running, peak
+        running += 1
+        peak = max(peak, running)
+        await asyncio.sleep(0.02)
+        running -= 1
+
+    await asyncio.gather(*[proc.process_update(_upd(u), handler()) for u in uids])
+    return peak
+
+
+async def test_room_members_are_serialized_and_other_rooms_are_not():
+    rooms = {1: 10, 2: 10, 3: 10, 4: 20}
+
+    async def room(uid):
+        return rooms.get(uid)
+
+    proc = PerUserUpdateProcessor(16, room_lookup=room)
+    assert await _max_parallel(proc, 1, 2, 3) == 1
+    assert await _max_parallel(proc, 1, 4) == 2
+    assert proc._locks == {}
+
+
+async def test_partner_change_while_waiting_relocks_and_keeps_user_order():
+    partners = {}
+
+    async def lookup(uid):
+        return partners.get(uid)
+
+    proc = PerUserUpdateProcessor(16, partner_lookup=lookup)
+    log = []
+    release = asyncio.Event()
+
+    async def blocker():
+        await release.wait()
+        log.append("blocker")
+
+    async def handler(tag):
+        log.append(tag)
+
+    tasks = [asyncio.create_task(proc.process_update(_upd(u), c)) for u, c in
+             ((2, blocker()), (1, handler("first")), (1, handler("second")))]
+    await asyncio.sleep(0.01)
+    assert log == ["first", "second"]  # هنوز جفت نیستن، منتظرِ 2 نمی‌مونن
+
+    log.clear()
+    partners[1] = 2
+    more = [asyncio.create_task(proc.process_update(_upd(1), handler(t))) for t in ("third", "fourth")]
+    await asyncio.sleep(0.01)
+    assert log == []  # پشتِ قفلِ طرفِ مقابل
+    release.set()
+    await asyncio.gather(*tasks, *more)
+    assert log == ["blocker", "third", "fourth"]
+    assert proc._locks == {}

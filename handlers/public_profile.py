@@ -43,6 +43,7 @@
 
 import html
 import logging
+from datetime import datetime
 
 _FA_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
 
@@ -395,17 +396,24 @@ async def handle_chat_request_accept(update: Update, context: ContextTypes.DEFAU
         await rc.clear_chat_request(request_id)
         return
 
-    await rc.clear_chat_request(request_id)
-    await rc.dequeue(acceptor_id)
-    await rc.dequeue(requester_id)
-    await rc.set_partner(acceptor_id, requester_id)
+    if not await rc.clear_chat_request(request_id):
+        await _edit_decision_message(query, "⚠️ این درخواست دیگه معتبر نیست.")
+        return
+    if not await rc.set_partner(acceptor_id, requester_id):
+        # همین لحظه یکی از دو طرف جای دیگه جفت شده؛ سکه‌ی درخواست برمی‌گرده
+        await refund_coins(requester_id, rc.CHAT_COIN_COST, "chat_request_reject_refund")
+        await _edit_decision_message(query, "یکی از دو طرف الان توی گفتگوی دیگه‌ایه، پس این درخواست قابلِ قبول نیست.")
+        return
 
     async with async_session() as session:
         chat_session = ChatSession(user_a_id=acceptor_id, user_b_id=requester_id)
         session.add(chat_session)
         await session.commit()
         await session.refresh(chat_session)
-        await rc.set_session_id(acceptor_id, requester_id, chat_session.id)
+        if not await rc.set_session_id(acceptor_id, requester_id, chat_session.id):
+            chat_session.ended_at = datetime.utcnow()
+            await session.commit()
+            return
 
     await increment_total_chats([acceptor_id, requester_id])
 
@@ -436,10 +444,10 @@ async def handle_chat_request_reject(update: Update, context: ContextTypes.DEFAU
     request_data = await rc.get_chat_request(request_id)
     rejector_id = query.from_user.id
 
-    await rc.clear_chat_request(request_id)
+    claimed = await rc.clear_chat_request(request_id)
     await _edit_decision_message(query, "❌ درخواست رد شد.")
 
-    if request_data is not None:
+    if claimed and request_data is not None:
         requester_id = request_data["requester_id"]
         await refund_coins(requester_id, rc.CHAT_COIN_COST, "chat_request_reject_refund")
 
