@@ -10,7 +10,7 @@
 
 An anonymous chat bot for Telegram. Users are matched at random or by filters, and can also talk in small group rooms. Reports are judged by AI.
 
-> **Live instance:** [@Blluchatbot](https://t.me/Blluchatbot)
+> **Live instance:** [@Blue_chat2bot](https://t.me/Blue_chat2bot)
 
 > **Note:** The bot's interface, messages, and AI prompts are in Persian (Farsi), and the location data covers Iran.
 
